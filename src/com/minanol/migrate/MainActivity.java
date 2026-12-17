@@ -754,7 +754,7 @@ public class MainActivity extends Activity {
             boolean on = r.info.checked;
             r.check.setChecked(on);
             r.checkData.setEnabled(on);
-            r.checkData.setAlpha(on ? 1f : 0.35f);
+            r.checkData.setAlpha(1f);
             r.checkData.setChecked(on && r.info.withData);
             refreshRowFiles(r);
         }
@@ -837,8 +837,8 @@ public class MainActivity extends Activity {
                 a.preset = isPresetPkg(pkg, sys.contains(pkg), pathMap.get(pkg));
                 a.done = eng.isVerified(pkg);
                 a.migrated = eng.isDone(pkg);
-                a.checked = !a.migrated && !a.preset && !offByDefault(pkg);
-                a.withData = false; // 默认只勾应用，数据需手动勾选
+                a.checked = false; // 默认全部不选，由用户手动勾选或点「全选」
+                a.withData = false; // 数据需在勾选应用后手动勾选
                 a.withFiles = appFileWant.contains(pkg);
                 AppInfo oldSel = appSel.get(pkg);
                 if (oldSel != null) {
@@ -877,13 +877,18 @@ public class MainActivity extends Activity {
                             .append(" /data/media/0/Android/data/").append(p).append(" /data/media/0/Android/media/").append(p)
                             .append(" /data/media/0/Android/obb/").append(p)
                             .append(" 2>/dev/null | awk '{s+=$1} END{print s+0}'); echo \"S ").append(p).append(" $s\"; ");
-                    // 应用「文件」候选目录：存在则统计占用与文件数（F|包名|目录|KB|文件数）
+                    // 应用「文件」候选目录：存在则统计占用与分类文件数（F|包名|目录|KB|总数|文档|表格|图片|视频）
                     for (String rel : candidateUserDirs(a)) {
                         String d = "/data/media/0/" + rel;
                         cmd.append("if [ -d '").append(d).append("' ]; then k=$(du -sk '").append(d)
-                                .append("' 2>/dev/null | cut -f1); n=$(find '").append(d)
-                                .append("' -type f 2>/dev/null | wc -l); echo \"F|").append(p).append("|")
-                                .append(rel).append("|${k:-0}|$n\"; fi; ");
+                                .append("' 2>/dev/null | cut -f1); c=$(find '").append(d)
+                                .append("' -type f 2>/dev/null | awk '{n++; f=$0; sub(/^.*\\//,\"\",f); c=split(f,x,\".\"); e=(c>1)?tolower(x[c]):\"\"; ")
+                                .append("if(e~/^(doc|docx|dot|dotx|wps|rtf|txt|md|pdf|odt|ott|pages|epub|mobi|ppt|pptx|pps|ppsx|dps|key)$/)d++; ")
+                                .append("else if(e~/^(xls|xlsx|xlsm|xlt|xltx|csv|tsv|et|ods|numbers)$/)s++; ")
+                                .append("else if(e~/^(jpg|jpeg|png|gif|bmp|webp|heic|heif|tif|tiff|svg|dng|raw)$/)p++; ")
+                                .append("else if(e~/^(mp4|mov|mkv|avi|wmv|flv|3gp|3g2|m4v|webm|ts|rmvb|rm|mpg|mpeg)$/)v++} ")
+                                .append("END{printf \"%d|%d|%d|%d|%d\", n+0, d+0, s+0, p+0, v+0}'); echo \"F|")
+                                .append(p).append("|").append(rel).append("|${k:-0}|$c\"; fi; ");
                     }
                 }
                 Root.Res dr = Root.exec(cmd.toString(), 900);
@@ -908,9 +913,9 @@ public class MainActivity extends Activity {
                     }
                 }
                 for (String line : dr.out.split("\n")) {
-                    // F|包名|目录|KB|文件数：应用「文件」候选目录的统计
+                    // F|包名|目录|KB|总数|文档|表格|图片|视频：应用「文件」候选目录的统计
                     String[] f = line.trim().split("\\|");
-                    if (f.length != 5 || !"F".equals(f[0])) continue;
+                    if (f.length != 9 || !"F".equals(f[0])) continue;
                     for (AppInfo a : chunk) {
                         if (!a.pkg.equals(f[1])) continue;
                         try {
@@ -919,6 +924,10 @@ public class MainActivity extends Activity {
                             if (n > 0) {
                                 a.userDirs.add(f[2]);
                                 a.fileCount += n;
+                                a.docCount += Integer.parseInt(f[5]);
+                                a.sheetCount += Integer.parseInt(f[6]);
+                                a.imgCount += Integer.parseInt(f[7]);
+                                a.vidCount += Integer.parseInt(f[8]);
                                 a.filesKb = (a.filesKb < 0 ? 0 : a.filesKb) + kb;
                             }
                         } catch (Exception ignored) {
@@ -1074,37 +1083,63 @@ public class MainActivity extends Activity {
         boolean on = r.info.checked;
         r.check.setChecked(on);
         r.checkData.setEnabled(on);
-        r.checkData.setAlpha(on ? 1f : 0.35f);
+        r.checkData.setAlpha(1f);
         r.checkData.setChecked(on && r.info.withData);
         refreshRowFiles(r);
     }
 
-    /** 「文件」勾选框：只有找到该应用主动保存的文件目录时才显示；可独立于「应用」勾选 */
+    /** 「文件」勾选框：始终显示；未找到用户保存的文件时置灰不可选。可独立于「应用」勾选 */
     private void refreshRowFiles(Row r) {
         if (r.checkFiles == null) return;
-        r.checkFiles.setVisibility(r.info.hasFiles ? View.VISIBLE : View.GONE);
+        r.checkFiles.setVisibility(View.VISIBLE);
         r.checkFiles.setEnabled(r.info.hasFiles);
         r.checkFiles.setAlpha(1f);
         r.checkFiles.setChecked(r.info.hasFiles && r.info.withFiles);
     }
 
-    /** 应用「文件」选项的候选目录（相对 /data/media/0）：常见办公 / 聊天应用的保存目录 */
+    /** 应用「文件」选项的候选目录（相对 /data/media/0）：常见办公 / 聊天 / 网盘 / 文档应用的用户保存目录 */
     private static final String[][] KNOWN_USER_DIRS = {
-            {"com.tencent.mm", "Download/WeiXin", "Pictures/WeiXin", "Documents/WeiXin", "Movies/WeiXin"},
+            // 聊天与办公协作
+            {"com.tencent.mm", "Download/WeiXin", "Pictures/WeiXin", "Documents/WeiXin", "Movies/WeiXin",
+                    "Download/WeChat", "Download/MicroMsg"},
             {"com.tencent.wework", "Download/WeiXinWork", "Download/WXWork", "Download/LocalWeixinWork",
-                    "DCIM/LocalWeixinWork", "Pictures/WeiXinWork", "Pictures/LocalWeixinWork", "Documents/WeiXinWork"},
+                    "DCIM/LocalWeixinWork", "Pictures/WeiXinWork", "Pictures/LocalWeixinWork", "Documents/WeiXinWork",
+                    "Download/WeCom"},
             {"com.tencent.mobileqq", "Download/QQ", "Pictures/QQ", "Documents/Tencent Files", "Tencent/QQ_Images",
-                    "Movies/QQVideoDownload"},
+                    "Movies/QQVideoDownload", "Tencent/QQfile_recv", "Download/QQfile_recv"},
+            {"com.tencent.tim", "Download/TIM", "Tencent/TIMfile_recv", "Pictures/TIM", "Documents/TIM"},
             {"com.alibaba.android.rimet", "Download/DingTalk", "DingTalk", "Pictures/DingTalk", "Documents/DingTalk"},
-            {"cn.wps.moffice_eng", "Download/WPSOffice", "Download/WPS", "Documents/WPS", "Documents/WPS Cloud Files",
-                    "kingsoftoffice"},
-            {"cn.wps.moffice_eng.xiaomi.lite", "Download/WPSOffice", "Download/WPS", "Documents/WPS", "Documents/WPS Cloud Files",
-                    "kingsoftoffice"},
-            {"cn.wps.moffice_i18n", "Download/WPSOffice", "Download/WPS", "Documents/WPS", "Documents/WPS Cloud Files",
-                    "kingsoftoffice"},
             {"com.ss.android.lark", "Download/Feishu", "Download/Lark", "Pictures/Feishu", "Pictures/Lark",
                     "Documents/Feishu", "Documents/Lark"},
-            {"cn.powerchina.pact", "Download/电建通", "Documents/电建通", "Pictures/电建通"},
+            {"com.huawei.welink", "Download/WeLink", "Documents/WeLink", "Pictures/WeLink"},
+            {"cn.powerchina.pact", "Download/电建通", "Documents/电建通", "Pictures/电建通",
+                    "Download/LocalWeixinWork", "DCIM/LocalWeixinWork"},
+            {"com.hdec.power_china_app", "Download/中国电建", "Documents/中国电建", "Pictures/中国电建"},
+            // 文档 / 办公套件
+            {"cn.wps.moffice_eng", "Download/WPSOffice", "Download/WPS", "Download/WPS Office", "Documents/WPS",
+                    "Documents/WPS Office", "Documents/WPS Cloud Files", "kingsoftoffice", "WPS Office"},
+            {"cn.wps.moffice_eng.xiaomi.lite", "Download/WPSOffice", "Download/WPS", "Download/WPS Office", "Documents/WPS",
+                    "Documents/WPS Office", "Documents/WPS Cloud Files", "kingsoftoffice", "WPS Office"},
+            {"cn.wps.moffice_i18n", "Download/WPSOffice", "Download/WPS", "Download/WPS Office", "Documents/WPS",
+                    "Documents/WPS Office", "Documents/WPS Cloud Files", "kingsoftoffice", "WPS Office"},
+            {"com.microsoft.office.word", "Documents/Office", "Download/Office"},
+            {"com.microsoft.office.excel", "Documents/Office", "Download/Office"},
+            {"com.microsoft.office.powerpoint", "Documents/Office", "Download/Office"},
+            {"com.microsoft.office.officehubrow", "Documents/Office", "Download/Office"},
+            {"com.tencent.docs", "Download/腾讯文档", "Documents/腾讯文档"},
+            {"com.intsig.camscanner", "CamScanner", "Download/CamScanner", "Documents/CamScanner"},
+            {"com.tencent.wemeet.app", "Download/腾讯会议", "Documents/腾讯会议"},
+            // 网盘 / 下载 / 邮件
+            {"com.baidu.netdisk", "BaiduNetdisk", "Download/BaiduNetdisk"},
+            {"com.alicloud.databox", "Download/阿里云盘", "Download/AliyunDrive"},
+            {"com.quark.browser", "Download/QuarkDownloads", "QuarkDownloads"},
+            {"com.UCMobile", "Download/UCDownloads", "UCDownloads"},
+            {"com.tencent.mtt", "Download/QQBrowser", "QQBrowser"},
+            {"com.chinamobile.mcloud", "Download/中国移动云盘", "Download/移动云盘"},
+            {"com.tencent.weiyun", "Download/Weiyun", "Weiyun"},
+            {"com.tencent.androidqqmail", "Download/QQMail", "Download/QQ邮箱"},
+            {"com.netease.mail", "Download/网易邮箱大师", "Download/NetEaseMail"},
+            {"com.microsoft.office.outlook", "Download/Outlook"},
     };
 
     private static List<String> candidateUserDirs(AppInfo a) {
@@ -1114,7 +1149,7 @@ public class MainActivity extends Activity {
                 for (int i = 1; i < e.length; i++) out.add(e[i]);
             }
         }
-        // 以应用名命名的目录（如 Download/QQ）：名称含特殊字符时不匹配
+        // 以应用名命名的目录（如 Download/QQ、Download/WPS Office）
         String lb = a.label == null ? "" : a.label.trim();
         if (plainDirName(lb)) {
             out.add("Download/" + lb);
@@ -1128,7 +1163,7 @@ public class MainActivity extends Activity {
         if (s.isEmpty() || s.length() > 40) return false;
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            if (c <= 32 || "'\\\"`$;&|<>()*?[]{}:~!".indexOf(c) >= 0) return false;
+            if (c < 32 || "'\"`$;&|<>()*?[]{}:~!".indexOf(c) >= 0) return false;
         }
         return true;
     }
@@ -1141,10 +1176,20 @@ public class MainActivity extends Activity {
         }
         String apkTxt = a.apkBytes >= 0 ? Proto.fmt(a.apkBytes) : "未知";
         String dataTxt = a.sizeKb > 0 ? Proto.fmt(a.sizeKb * 1024) : "无";
-        String extra = a.preset ? " · 预置" : (offByDefault(a.pkg) ? " · 默认不选" : "");
-        // 有「文件」时单独占一行，避免单行被截断
-        String fileTxt = a.hasFiles ? "\n文件 " + (a.filesKb > 0 ? Proto.fmt(a.filesKb * 1024) : "0 B")
-                + "（" + a.fileCount + " 个）" : "";
+        String extra = a.preset ? " · 预置" : "";
+        // 有「文件」时单独占行，避免单行被截断；按类型给出数量
+        String fileTxt = "";
+        if (a.hasFiles) {
+            int other = a.fileCount - a.docCount - a.sheetCount - a.imgCount - a.vidCount;
+            StringBuilder fb = new StringBuilder("\n用户保存的文件 ");
+            fb.append(a.filesKb > 0 ? Proto.fmt(a.filesKb * 1024) : "0 B").append("\n")
+                    .append("文档 ").append(a.docCount)
+                    .append(" · 表格 ").append(a.sheetCount)
+                    .append(" · 图片 ").append(a.imgCount)
+                    .append(" · 视频 ").append(a.vidCount);
+            if (other > 0) fb.append(" · 其他 ").append(other);
+            fileTxt = fb.toString();
+        }
         r.sub.setText("应用 " + apkTxt + " · 数据 " + dataTxt + fileTxt + extra);
     }
 
@@ -1183,7 +1228,7 @@ public class MainActivity extends Activity {
         for (AppInfo a : apps) {
             a.done = senderEngine != null && senderEngine.isVerified(a.pkg);
             a.migrated = senderEngine != null && senderEngine.isDone(a.pkg);
-            a.checked = !a.migrated && !a.preset && !offByDefault(a.pkg);
+            a.checked = false;
             a.withData = false;
         }
         sortApps(apps);
@@ -1801,7 +1846,7 @@ public class MainActivity extends Activity {
             a.withData = true;
             list.add(a);
         }
-        // 应用「文件」：勾选了「文件」的应用，其主动保存目录作为文件夹原子加入队列（不要求应用本身被勾选）
+        // 应用「文件」：勾选了「文件」的应用，其保存目录作为文件夹原子加入队列（不要求应用本身被勾选）
         for (AppInfo a : apps) {
             if (!a.withFiles || !a.hasFiles || a.userDirs == null) continue;
             for (String rel : a.userDirs) {

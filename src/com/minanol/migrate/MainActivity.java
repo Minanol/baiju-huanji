@@ -81,7 +81,7 @@ public class MainActivity extends Activity {
     private ProgressBar sBar;
     private ScrollView sLogScroll, sListScroll;
     private LinearLayout sListBox, sListHeader, sProgressPanel;
-    private Button sStart;
+    private Button sStart, sFinish;
     private final List<String> sLogLines = new ArrayList<>();
 
     // ---------------- receiver state
@@ -204,8 +204,6 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences("migrate_state", MODE_PRIVATE);
-        // 和视频 App 一样：只要这个界面在前台就强制保持屏幕常亮
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         requestNotificationPermission();
         showHome();
     }
@@ -224,7 +222,45 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        updateScreenOn();
+    }
+
+    /** 仅传输进行中保持屏幕常亮；未开始或传输完成后允许正常息屏 */
+    private void updateScreenOn() {
+        boolean transferring = (senderEngine != null && senderEngine.isTransferring())
+                || (receiverEngine != null && receiverEngine.isTransferring())
+                || (screen != SCREEN_RECEIVER && senderState == RUNNING);
+        if (transferring) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+    }
+
+    /** 绑定发送完成后的「完成」按钮：回主页并回退热点 / WiFi 设置 */
+    private void bindFinishButton() {
+        sFinish = findViewById(R.id.btnFinish);
+        if (sFinish != null) {
+            sFinish.setOnClickListener(v -> goHome());
+            sFinish.setVisibility(View.GONE);
+        }
+    }
+
+    /** 传输完成：显示「完成」「继续选择」两个选项（此时允许息屏） */
+    private void showFinishOptions() {
+        if (sStart != null) {
+            sStart.setText("继续选择");
+            sStart.setEnabled(true);
+        }
+        if (sFinish != null) {
+            sFinish.setEnabled(true);
+            sFinish.setVisibility(View.VISIBLE);
+        }
+        updateScreenOn();
+    }
+
+    private void hideFinishOptions() {
+        if (sFinish != null) sFinish.setVisibility(View.GONE);
     }
 
     @Override
@@ -255,10 +291,40 @@ public class MainActivity extends Activity {
         if (screen == SCREEN_FILES || screen == SCREEN_PICKER) {
             showSender();
         } else if (screen != SCREEN_HOME) {
-            goHome();
+            tryGoHome();
         } else {
             super.onBackPressed();
         }
+    }
+
+    private AlertDialog abortDialog;
+
+    /** 返回首页：传输中先确认；若接收端已采用「先清空再写入」，提示中止会丢失旧数据 */
+    private void tryGoHome() {
+        boolean transferring = (senderEngine != null && senderEngine.isTransferring())
+                || (receiverEngine != null && receiverEngine.isTransferring());
+        if (!transferring) {
+            goHome();
+            return;
+        }
+        if (abortDialog != null && abortDialog.isShowing()) return;
+        boolean risky = (senderEngine != null && senderEngine.isRiskyTransfer())
+                || (receiverEngine != null && receiverEngine.isRiskyTransfer());
+        boolean selfRecv = receiverEngine != null && receiverEngine.isRiskyTransfer();
+        String side = selfRecv ? "本机" : "接收端";
+        String msg = risky
+                ? side + "剩余空间不足，已采用覆盖写入：旧数据已被清空并开始写入新数据。\n\n现在中止，旧数据将无法恢复。"
+                : "传输尚未完成，确定中止？\n\n当前未采用清空写入，中止后" + side + "原有数据会保留或回滚。";
+        abortDialog = new AlertDialog.Builder(this)
+                .setTitle(risky ? "中止将丢失旧数据" : "中止传输")
+                .setMessage(msg)
+                .setPositiveButton(risky ? "仍然中止" : "中止", (d, w) -> {
+                    abortDialog = null;
+                    goHome();
+                })
+                .setNegativeButton("继续传输", (d, w) -> abortDialog = null)
+                .setOnCancelListener(d -> abortDialog = null)
+                .show();
     }
 
     private void goHome() {
@@ -278,6 +344,8 @@ public class MainActivity extends Activity {
         Hub.receiver = null;
         Hub.senderFileMode = false;
         Hub.senderTab = 0;
+        senderState = LIST;
+        hideFinishOptions();
         appSel.clear();
         fileSel.clear();
         wifiSel.clear();
@@ -290,6 +358,7 @@ public class MainActivity extends Activity {
         appFileWant.clear();
         KeepAlive.stop(this);
         showHome();
+        updateScreenOn();
     }
 
     // ================================================================== 网络方式（谁开热点）
@@ -574,8 +643,7 @@ public class MainActivity extends Activity {
             public void onAllDone(String summary, int ok, int fail) {
                 if (senderEngine != ref[0] || ref[0] == null) return;
                 senderState = FINISHED;
-                sStart.setText("返回列表");
-                sStart.setEnabled(true);
+                showFinishOptions();
             }
         };
 
@@ -624,9 +692,9 @@ public class MainActivity extends Activity {
                 sListScroll.setVisibility(View.GONE);
                 sListHeader.setVisibility(View.GONE);
                 sProgressPanel.setVisibility(View.VISIBLE);
-                sStart.setText("返回列表");
-                sStart.setEnabled(true);
+                showFinishOptions();
             } else {
+                hideFinishOptions();
                 sStatus.setText(senderConnected ? "已连接 · 可以开始传输" : "等待新设备连接…");
                 sStart.setText("开始传输");
                 if (apps.isEmpty()) loadApps(eng);
@@ -638,6 +706,7 @@ public class MainActivity extends Activity {
             eng.setListener(l);
             eng.resync();
         }
+        updateScreenOn();
     }
 
     private void bindSenderViews() {
@@ -654,6 +723,7 @@ public class MainActivity extends Activity {
         sListHeader = findViewById(R.id.listHeader);
         sProgressPanel = findViewById(R.id.progressPanel);
         sStart = findViewById(R.id.btnStart);
+        bindFinishButton();
         sSortAlpha = findViewById(R.id.btnSortAlpha);
         sSortSize = findViewById(R.id.btnSortSize);
         sPresetBtn = findViewById(R.id.btnPreset);
@@ -676,7 +746,7 @@ public class MainActivity extends Activity {
             updatePresetButton();
             updateSel();
         });
-        findViewById(R.id.btnBack).setOnClickListener(v -> goHome());
+        findViewById(R.id.btnBack).setOnClickListener(v -> tryGoHome());
         findViewById(R.id.btnAll).setOnClickListener(v -> {
             for (AppInfo a : apps) {
                 if (presetFilter && a.preset) continue;
@@ -1207,6 +1277,8 @@ public class MainActivity extends Activity {
             return;
         }
         senderState = RUNNING;
+        hideFinishOptions();
+        updateScreenOn();
         sListScroll.setVisibility(View.GONE);
         sListHeader.setVisibility(View.GONE);
         sProgressPanel.setVisibility(View.VISIBLE);
@@ -1317,8 +1389,7 @@ public class MainActivity extends Activity {
             public void onAllDone(String summary, int ok, int fail) {
                 if (senderEngine != ref[0] || ref[0] == null) return;
                 senderState = FINISHED;
-                sStart.setText("返回列表");
-                sStart.setEnabled(true);
+                showFinishOptions();
             }
         };
 
@@ -1352,14 +1423,19 @@ public class MainActivity extends Activity {
             browseDir("");
         } else {
             Hub.net.resync();
-            senderState = eng.isTransferring() ? RUNNING : LIST;
+            senderState = eng.isTransferring() ? RUNNING : (eng.isFinished() ? FINISHED : LIST);
             sTopDot.getBackground().mutate().setTint(senderConnected ? 0xFF34D399 : 0xFFFBBF24);
             if (senderState == RUNNING) {
                 showFileProgress(true);
+                hideFinishOptions();
                 sStart.setText("传输中…");
                 sStart.setEnabled(false);
                 sOverall.setText("恢复中…");
+            } else if (senderState == FINISHED) {
+                showFileProgress(true);
+                showFinishOptions();
             } else {
+                hideFinishOptions();
                 sStatus.setText(senderConnected ? "已连接 · 可以开始传输" : "等待新设备连接…");
                 sStart.setText("开始传输");
                 browseDir(curDir);
@@ -1367,6 +1443,7 @@ public class MainActivity extends Activity {
             eng.setListener(l);
             eng.resync();
         }
+        updateScreenOn();
     }
 
     private void bindFileViews() {
@@ -1382,6 +1459,7 @@ public class MainActivity extends Activity {
         sListBox = findViewById(R.id.listBox);
         sProgressPanel = findViewById(R.id.progressPanel);
         sStart = findViewById(R.id.btnStart);
+        bindFinishButton();
         sListHeader = null;
         sSortAlpha = null;
         sSortSize = null;
@@ -1890,6 +1968,8 @@ public class MainActivity extends Activity {
             return;
         }
         senderState = RUNNING;
+        hideFinishOptions();
+        updateScreenOn();
         if (screen == SCREEN_SENDER) {
             if (sListScroll != null) sListScroll.setVisibility(View.GONE);
             if (sListHeader != null) sListHeader.setVisibility(View.GONE);
@@ -1910,6 +1990,7 @@ public class MainActivity extends Activity {
     }
 
     private void returnToCurrentList() {
+        hideFinishOptions();
         if (screen == SCREEN_SENDER) {
             backToList();
         } else if (screen == SCREEN_FILES) {
@@ -1920,6 +2001,7 @@ public class MainActivity extends Activity {
             if (sStart != null) sStart.setText("开始传输");
             refreshFooter();
         }
+        updateScreenOn();
     }
 
     private void backToFiles() {
@@ -1992,10 +2074,7 @@ public class MainActivity extends Activity {
             public void onAllDone(String summary, int ok, int fail) {
                 if (senderEngine != ref[0] || ref[0] == null) return;
                 senderState = FINISHED;
-                if (sStart != null) {
-                    sStart.setText("返回列表");
-                    sStart.setEnabled(true);
-                }
+                showFinishOptions();
             }
         };
 
@@ -2031,14 +2110,15 @@ public class MainActivity extends Activity {
             if (sTopDot != null) sTopDot.getBackground().mutate().setTint(senderConnected ? 0xFF34D399 : 0xFFFBBF24);
             if (senderState == RUNNING) {
                 showPickerProgress(true);
+                hideFinishOptions();
                 sStart.setText("传输中…");
                 sStart.setEnabled(false);
                 sOverall.setText("恢复中…");
             } else if (senderState == FINISHED) {
                 showPickerProgress(true);
-                sStart.setText("返回列表");
-                sStart.setEnabled(true);
+                showFinishOptions();
             } else {
+                hideFinishOptions();
                 if (sStatus != null) sStatus.setText(senderConnected ? "已连接 · 可以开始传输" : "等待新设备连接…");
                 if (sStart != null) {
                     sStart.setText("开始传输");
@@ -2050,6 +2130,7 @@ public class MainActivity extends Activity {
         }
         loadPickerTab(tab);
         refreshFooter();
+        updateScreenOn();
     }
 
     private void bindPickerViews() {
@@ -2063,6 +2144,7 @@ public class MainActivity extends Activity {
         sLogScroll = findViewById(R.id.logScroll);
         sProgressPanel = findViewById(R.id.progressPanel);
         sStart = findViewById(R.id.btnStart);
+        bindFinishButton();
         sListScroll = null;
         sListBox = null;
         sListHeader = null;
@@ -2834,7 +2916,7 @@ public class MainActivity extends Activity {
         rLog = findViewById(R.id.logText);
         rLogScroll = findViewById(R.id.logScroll);
         bindNetBar(SCREEN_RECEIVER);
-        findViewById(R.id.btnBack).setOnClickListener(v -> goHome());
+        findViewById(R.id.btnBack).setOnClickListener(v -> tryGoHome());
         rTopDot.getBackground().mutate().setTint(0xFFFBBF24);
 
         final ReceiverEngine[] ref = new ReceiverEngine[1];
@@ -2848,6 +2930,7 @@ public class MainActivity extends Activity {
             @Override
             public void onConnected(String senderName, boolean connected) {
                 if (receiverEngine != ref[0] || ref[0] == null) return;
+                updateScreenOn();
                 rTopDot.getBackground().mutate().setTint(connected ? 0xFF34D399 : 0xFFFBBF24);
                 if (!connected) {
                     if (ref[0].hasResult()) return; // 保留“已恢复成功”结果，不被断线文案覆盖
@@ -2884,12 +2967,14 @@ public class MainActivity extends Activity {
             @Override
             public void onBegin() {
                 if (receiverEngine != ref[0] || ref[0] == null) return;
+                updateScreenOn();
                 if (rResult != null) rResult.setVisibility(View.GONE);
             }
 
             @Override
             public void onRestoreResult(boolean success, String title, String detail) {
                 if (receiverEngine != ref[0] || ref[0] == null) return;
+                updateScreenOn();
                 if (rResult == null) return;
                 rResult.setVisibility(View.VISIBLE);
                 rResult.setTextColor(success ? 0xFF34D399 : 0xFFFBBF24);
@@ -2927,5 +3012,6 @@ public class MainActivity extends Activity {
             eng.resync();
         }
         updateNetButtons();
+        updateScreenOn();
     }
 }

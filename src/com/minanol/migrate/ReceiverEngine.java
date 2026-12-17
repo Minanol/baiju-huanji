@@ -8,6 +8,7 @@ import android.os.Build;
 import android.provider.ContactsContract;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.StatFs;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -101,6 +102,8 @@ public class ReceiverEngine {
     private final Handler main = new Handler(Looper.getMainLooper());
 
     private volatile boolean running;
+    /** 正在进行的「先清空再写入」恢复通道数：大于 0 时中止会丢失旧数据，需要用户确认 */
+    private volatile int riskyLanes = 0;
     private volatile boolean connected;
     private volatile boolean connectedEver;
     private ServerSocket[] srvs = new ServerSocket[Proto.PORTS_DATA.length];
@@ -175,6 +178,91 @@ public class ReceiverEngine {
 
     public boolean isTransferring() {
         return !batchEnded && (planCount > 0 || !active.isEmpty());
+    }
+
+    /** 当前是否正在以「先清空再写入」方式恢复（此时中止会丢旧数据，需提示风险） */
+    public boolean isRiskyTransfer() {
+        return riskyLanes > 0 && isTransferring();
+    }
+
+    private synchronized void riskyOn() {
+        riskyLanes++;
+    }
+
+    private synchronized void riskyOff() {
+        if (riskyLanes > 0) riskyLanes--;
+    }
+
+    private static final long SPACE_MARGIN_B = 200L * 1024 * 1024;
+
+    private static long freeBytes(String path) {
+        try {
+            StatFs fs = new StatFs(path);
+            return fs.getAvailableBytes();
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /**
+     * 是否可以采用「先把旧数据改名备份、失败可回滚」的安全恢复：
+     * 需要剩余空间容纳完整的新数据（加安全余量）；空间不足时退回「先清空再写入」。
+     */
+    private static boolean canStage(long freeB, long estB) {
+        if (freeB < 0) return true;
+        if (estB <= 0) return freeB >= 512L * 1024 * 1024;
+        return freeB >= estB + SPACE_MARGIN_B;
+    }
+
+    /** 应用数据路径对应的备份路径：同目录下的隐藏名（同一分区 rename，不额外占空间） */
+    private static String appBackupPath(String rel) {
+        String full = "/data/" + rel;
+        int slash = full.lastIndexOf('/');
+        return full.substring(0, slash) + "/.migbak_" + full.substring(slash + 1);
+    }
+
+    /** 把旧数据目录改名备份；返回是否全部成功（失败会把自己已移动的部分还原） */
+    private boolean backupAppDirs(List<String> paths) {
+        StringBuilder sb = new StringBuilder();
+        for (String p : paths) {
+            String src = "/data/" + p;
+            String bak = appBackupPath(p);
+            sb.append("rm -rf ").append(shq(bak)).append("; ");
+            sb.append("if [ -e ").append(shq(src)).append(" ] || [ -L ").append(shq(src)).append(" ]; then mv ")
+                    .append(shq(src)).append(" ").append(shq(bak)).append(" || echo MIGFAIL; fi; ");
+        }
+        sb.append("true");
+        Root.Res r = Root.exec(sb.toString(), 1200);
+        if (r.out.contains("MIGFAIL")) {
+            restoreAppBackups(paths, false);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * 还原备份：有备份的路径先清掉（可能只写了一半的）新数据，再把备份改名回来。
+     * wipeNoBackup=true 时，没有备份的路径也删掉新写入的半成品（恢复阶段用）。
+     */
+    private void restoreAppBackups(List<String> paths, boolean wipeNoBackup) {
+        StringBuilder sb = new StringBuilder();
+        for (String p : paths) {
+            String dst = "/data/" + p;
+            String bak = appBackupPath(p);
+            sb.append("if [ -e ").append(shq(bak)).append(" ] || [ -L ").append(shq(bak)).append(" ]; then rm -rf ")
+                    .append(shq(dst)).append("; mv ").append(shq(bak)).append(" ").append(shq(dst)).append("; ");
+            if (wipeNoBackup) sb.append("else rm -rf ").append(shq(dst)).append("; ");
+            sb.append("fi; ");
+        }
+        sb.append("true");
+        Root.exec(sb.toString(), 2400);
+    }
+
+    private void dropAppBackups(List<String> paths) {
+        StringBuilder sb = new StringBuilder();
+        for (String p : paths) sb.append("rm -rf ").append(shq(appBackupPath(p))).append("; ");
+        sb.append("true");
+        Root.exec(sb.toString(), 1200);
     }
 
     public boolean isConnected() {
@@ -1152,6 +1240,11 @@ public class ReceiverEngine {
         String msg = "未知错误";
         long rx = 0;
         boolean started = false;
+        boolean staged = false;
+        boolean committed = false;
+        boolean riskyLane = false;
+        String q = "";
+        String fbak = "";
         try {
             if (!validMediaRel(rel)) {
                 Proto.sendLine(out, errObj("非法路径"));
@@ -1168,7 +1261,7 @@ public class ReceiverEngine {
             log("▶ " + label);
             pushSnapshot();
 
-            String q = shq("/data/media/0/" + rel);
+            q = shq("/data/media/0/" + rel);
             // 目标已有同名文件 / 非空文件夹：交给发送端弹窗选跳过或替换
             Root.Res cr = Root.exec("if [ -d " + q + " ]; then [ -n \"$(ls -A " + q + " 2>/dev/null)\" ] && echo C || true; "
                     + "elif [ -e " + q + " ] || [ -L " + q + " ]; then echo C; fi", 120);
@@ -1193,17 +1286,45 @@ public class ReceiverEngine {
                 }
                 log("替换：" + label);
             }
-            // 原子替换：先清掉同名旧路径；上级目录缺失时逐级复刻创建（含属主/权限/上下文）
+            // 原子替换：空间充足时先把同名旧路径改名备份（同一分区 rename，失败可回滚）；
+            // 空间不足时退回「先清空再写入」，并在响应里标记 risky 让发送端提示风险
             int slash = rel.lastIndexOf('/');
             String parent = slash > 0 ? "/data/media/0/" + rel.substring(0, slash) : "/data/media/0";
             String pq = shq(parent);
-            Root.exec("rm -rf " + q + "; p=" + pq + "; "
+            String fname = slash >= 0 ? rel.substring(slash + 1) : rel;
+            fbak = shq(parent + "/.migbak_" + fname);
+            long freeB = freeBytes("/data/media/0");
+            staged = canStage(freeB, estB);
+            boolean hadOld = false;
+            if (staged) {
+                Root.Res oe = Root.exec("if [ -e " + q + " ] || [ -L " + q + " ]; then echo Y; fi", 120);
+                hadOld = oe.out.contains("Y");
+                if (hadOld) {
+                    Root.Res br = Root.exec("rm -rf " + fbak + "; mv " + q + " " + fbak + " || echo MIGFAIL; true", 600);
+                    if (br.out.contains("MIGFAIL")) {
+                        log("旧文件备份失败，改用覆盖写入");
+                        staged = false;
+                    }
+                }
+            }
+            if (staged) {
+                log("安全恢复：旧文件" + (hadOld ? "已备份" : "不存在")
+                        + (estB > 0 && freeB >= 0 ? "（剩余 " + Proto.fmt(freeB) + " / 需要约 " + Proto.fmt(estB) + "）" : "")
+                        + "，失败或中止可回滚");
+            } else {
+                riskyOn();
+                riskyLane = true;
+                log("剩余空间不足，改用覆盖写入：旧文件已删除，中止传输后将无法恢复"
+                        + (estB > 0 && freeB >= 0 ? "（剩余 " + Proto.fmt(freeB) + " / 需要约 " + Proto.fmt(estB) + "）" : ""));
+            }
+            // 上级目录缺失时逐级复刻创建（含属主/权限/上下文）
+            Root.exec((staged ? "" : "rm -rf " + q + "; ") + "p=" + pq + "; "
                     + "while [ \"$p\" != \"/data/media/0\" ] && [ ! -d \"$p\" ]; do "
                     + "mkdir -p \"$p\" && chown 1023:1023 \"$p\" && chmod 771 \"$p\" && chcon u:object_r:media_rw_data_file:s0 \"$p\" 2>/dev/null; "
                     + "p=$(dirname \"$p\"); done; "
                     + "if [ " + pq + " != \"/data/media/0\" ] && [ -d " + pq + " ]; then "
                     + "chown 1023:1023 " + pq + " 2>/dev/null; chcon u:object_r:media_rw_data_file:s0 " + pq + " 2>/dev/null; fi; true", 600);
-            Proto.sendLine(out, new JSONObject().put("ready", true));
+            Proto.sendLine(out, new JSONObject().put("ready", true).put("risky", !staged).put("staged", staged));
 
             Process tp = Root.start("tar -xf - -C /data/media/0");
             activeProcs.add(tp);
@@ -1273,6 +1394,11 @@ public class ReceiverEngine {
             res.put("md5", md5Hex(dig.digest()));
             res.put("md5ok", true);
             Proto.sendLine(out, res);
+            if (staged) {
+                Root.exec("rm -rf " + fbak, 1200);
+                committed = true;
+                log("恢复完成，已清理旧文件备份：" + label);
+            }
             ok = true;
             msg = Proto.fmt(rx) + " · MD5一致";
             if (trc == 1 && terr.length() > 0) msg += " · tar:" + Proto.tail(terr, 60);
@@ -1283,6 +1409,13 @@ public class ReceiverEngine {
             } catch (Exception ignored) {
             }
         } finally {
+            if (riskyLane) riskyOff();
+            if (staged && !committed && !q.isEmpty()) {
+                // 回滚：清掉可能写入的半成品，再把备份改回原名
+                Root.exec("rm -rf " + q + "; if [ -e " + fbak + " ] || [ -L " + fbak + " ]; then mv " + fbak + " " + q + "; fi; true", 2400);
+                msg = msg + " · 已回滚旧数据";
+                log("恢复未完成，已回滚旧文件：" + label);
+            }
             if (started) {
                 active.remove(key);
                 if (ok) {
@@ -1304,6 +1437,10 @@ public class ReceiverEngine {
         boolean ok = false;
         String msg = "未知错误";
         boolean started = false;
+        boolean staged = false;
+        boolean committed = false;
+        boolean riskyLane = false;
+        List<String> paths = new ArrayList<>();
         try {
             s.setTcpNoDelay(true);
             InputStream in = s.getInputStream();
@@ -1344,7 +1481,6 @@ public class ReceiverEngine {
             allowed.add("media/0/Android/data/" + pkg);
             allowed.add("media/0/Android/media/" + pkg);
             allowed.add("media/0/Android/obb/" + pkg);
-            List<String> paths = new ArrayList<>();
             JSONArray pa = h.optJSONArray("paths");
             if (pa != null) {
                 for (int i = 0; i < pa.length(); i++) {
@@ -1457,11 +1593,27 @@ public class ReceiverEngine {
             }
             final String uid = meta[0], privCtx = meta[1], userdeCtx = meta[2], egid = meta[3];
 
-            // 3) 清空旧数据
+            // 3) 处理旧数据：空间充足时先把旧目录改名备份（同一分区 rename，失败可回滚），
+            //    空间不足时退回「先清空再写入」，并在响应里标记 risky 让发送端提示风险
             Root.exec("am force-stop " + pkg, 30);
-            clearTablet(pkg, paths);
+            long freeB = freeBytes("/data");
+            staged = canStage(freeB, estB);
+            if (staged && !backupAppDirs(paths)) {
+                log("旧数据备份失败，改用覆盖写入");
+                staged = false;
+            }
+            if (staged) {
+                log("安全恢复：旧数据已备份" + (estB > 0 ? "（剩余 " + Proto.fmt(freeB) + " / 需要约 " + Proto.fmt(estB) + "）" : "")
+                        + "，失败或中止可回滚");
+            } else {
+                clearTablet(pkg, paths);
+                riskyOn();
+                riskyLane = true;
+                log("剩余空间不足，改用覆盖写入：旧数据已清空，中止传输后将无法恢复"
+                        + (estB > 0 && freeB >= 0 ? "（剩余 " + Proto.fmt(freeB) + " / 需要约 " + Proto.fmt(estB) + "）" : ""));
+            }
 
-            Proto.sendLine(out, new JSONObject().put("ready", true));
+            Proto.sendLine(out, new JSONObject().put("ready", true).put("risky", !staged).put("staged", staged));
 
             // 4) 接收 tar 流并解包
             Process tp = Root.start("tar -xf - -C /data");
@@ -1548,6 +1700,11 @@ public class ReceiverEngine {
             res.put("md5ok", true);
             Proto.sendLine(out, res);
 
+            if (staged) {
+                dropAppBackups(paths);
+                committed = true;
+                log("恢复完成，已清理旧数据备份：" + label);
+            }
             ok = true;
             msg = Proto.fmt(duKb * 1024);
             if (wantEntries > 0 && eTab >= 0 && eTab != wantEntries) msg += " · 条目数不一致";
@@ -1559,6 +1716,12 @@ public class ReceiverEngine {
             } catch (Exception ignored) {
             }
         } finally {
+            if (riskyLane) riskyOff();
+            if (staged && !committed && !paths.isEmpty()) {
+                restoreAppBackups(paths, true);
+                msg = msg + " · 已回滚旧数据";
+                log("恢复未完成，已回滚旧数据：" + label);
+            }
             if (started) {
                 active.remove(pkg);
                 if (ok) {

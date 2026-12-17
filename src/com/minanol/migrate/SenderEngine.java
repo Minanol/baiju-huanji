@@ -61,6 +61,8 @@ public class SenderEngine {
     private static class Result {
         boolean ok;
         boolean verified;
+        /** 接收端该通道以「先清空再写入」方式恢复（中止会丢旧数据，需要风险提示） */
+        boolean risky;
         String msg = "";
         long bytes = 0;
         int count = 0;
@@ -100,6 +102,8 @@ public class SenderEngine {
     private volatile boolean transferring;
     private volatile boolean connected;
     private volatile boolean abortFlag;
+    /** 正在进行的「先清空再写入」恢复通道数：大于 0 时中止会丢失接收端旧数据，需要用户确认 */
+    private volatile int riskyLanes = 0;
     private volatile String peerIp;
     /** 接收端上报的全部可用地址（首个是控制连接源地址），数据连接逐个尝试 */
     private volatile List<String> peerIps = new ArrayList<>();
@@ -167,6 +171,30 @@ public class SenderEngine {
 
     public boolean isTransferring() {
         return transferring;
+    }
+
+    /** 当前是否有通道正在接收端以「先清空再写入」方式恢复（中止会丢旧数据，需提示风险） */
+    public boolean isRiskyTransfer() {
+        return riskyLanes > 0 && transferring;
+    }
+
+    /** 每个数据通道当前项是否已在接收端标记为「覆盖写入」 */
+    private final boolean[] laneRisky = new boolean[Proto.PORTS_DATA.length];
+
+    private synchronized void markLaneRisky(int lane) {
+        if (lane < 0 || lane >= laneRisky.length) return;
+        if (!laneRisky[lane]) {
+            laneRisky[lane] = true;
+            riskyLanes++;
+        }
+    }
+
+    private synchronized void clearLaneRisky(int lane) {
+        if (lane < 0 || lane >= laneRisky.length) return;
+        if (laneRisky[lane]) {
+            laneRisky[lane] = false;
+            if (riskyLanes > 0) riskyLanes--;
+        }
     }
 
     public boolean isFinished() {
@@ -472,6 +500,10 @@ public class SenderEngine {
         if (!connected || peerPorts == null || transferring) return;
         transferring = true;
         abortFlag = false;
+        synchronized (this) {
+            riskyLanes = 0;
+            for (int i = 0; i < laneRisky.length; i++) laneRisky[i] = false;
+        }
         finished = false;
         lastSummary = null;
         activeBytes.clear();
@@ -620,6 +652,7 @@ public class SenderEngine {
                     log("↻ " + app.label + " 重试中…");
                 }
             }
+            clearLaneRisky(lane);
             activeBytes.remove(app.pkg);
             activeMap.remove(app.pkg);
             long secs = Math.max(1, (System.currentTimeMillis() - t0) / 1000);
@@ -874,6 +907,8 @@ public class SenderEngine {
                 return rr;
             }
             if (!rep.optBoolean("ready")) return fail("接收端未就绪");
+            boolean risky = rep.optBoolean("risky", false);
+            if (risky) markLaneRisky(lane);
 
             // ---- 推 tar 流
             s.setSoTimeout(0);
@@ -940,6 +975,7 @@ public class SenderEngine {
             Result r = new Result();
             r.ok = true;
             r.verified = true;
+            r.risky = risky;
             r.msg = m;
             r.bytes = nbytes;
             return r;
@@ -1135,6 +1171,8 @@ public class SenderEngine {
                 }
             }
             if (!rep.optBoolean("ready")) return fail("接收端未就绪");
+            boolean riskyFile = rep.optBoolean("risky", false);
+            if (riskyFile) markLaneRisky(lane);
 
             s.setSoTimeout(0);
             String cmd = "tar -cf - -C /data/media/0 " + shq("./" + rel);
@@ -1190,6 +1228,7 @@ public class SenderEngine {
             Result r = new Result();
             r.ok = true;
             r.verified = true;
+            r.risky = riskyFile;
             r.bytes = res.optLong("bytes", 0);
             r.msg = Proto.fmt(r.bytes) + " · MD5一致";
             if (trc == 1 && terr.length() > 0) r.msg += " · tar:" + Proto.tail(terr, 60);

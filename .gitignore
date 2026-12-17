@@ -1,0 +1,25 @@
+# Build outputs
+out/
+gen/
+dist/
+*.apk
+*.idsig
+*.dex
+*.class
+
+# Signing keys (generated locally by build.sh or provided by maintainer)
+keystore.jks
+*.jks
+*.keystore
+
+# Local tooling
+ui.py
+local.properties
+.gradle/
+.idea/
+*.iml
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp

@@ -499,25 +499,16 @@ public class NetAgent {
         takeSnapshot();
         final boolean wifiWasOn = isWifiEnabled();
         final String prevStaSsid = curStaSsid();
-        final int staFreq = curStaFreqMhz();
         // 只在确实有热点开着的时候才关热点；绝不主动关 WiFi
         if (isApActive()) {
             Root.exec("cmd wifi stop-softap", 30);
             sleep(900);
             log("关闭已有热点");
         }
-        // 选热点频段：尽量与当前 WiFi 所在频段错开，这样开热点时 WiFi 仍保持连接、不断网
+        // 选热点频段：优先速度，始终先试 5GHz（160/80/40/20），失败或把原 WiFi 顶掉时再退回 2.4GHz
         List<String[]> tries = new ArrayList<>();
-        if (prevStaSsid != null && staFreq >= 4900) {
-            addTries(tries, "2", "40", "20");
-            addTries(tries, "5", "160", "80", "40", "20");
-        } else if (prevStaSsid != null && staFreq > 0) {
-            addTries(tries, "5", "160", "80", "40", "20");
-            addTries(tries, "2", "40", "20");
-        } else {
-            addTries(tries, "5", "160", "80", "40", "20");
-            addTries(tries, "2", "40", "20");
-        }
+        addTries(tries, "5", "160", "80", "40", "20");
+        addTries(tries, "2", "40", "20");
         for (int ti = 0; ti < tries.size(); ti++) {
             if (!isCurrent(g)) return;
             String[] tr = tries.get(ti);
@@ -603,18 +594,6 @@ public class NetAgent {
         Root.Res r = Root.exec("cmd wifi status 2>/dev/null | grep -m1 'Wifi is connected to'", 20);
         Matcher m = Pattern.compile("Wifi is connected to \"(.*)\"").matcher(r.out.trim());
         return m.find() ? m.group(1) : null;
-    }
-
-    private static int curStaFreqMhz() {
-        Root.Res r = Root.exec("cmd wifi status 2>/dev/null | grep -m1 'Frequency:'", 20);
-        Matcher m = Pattern.compile("Frequency:\\s*(\\d+)MHz").matcher(r.out);
-        if (m.find()) {
-            try {
-                return Integer.parseInt(m.group(1));
-            } catch (Exception ignored) {
-            }
-        }
-        return 0;
     }
 
     private void waitStaSsid(String ssid, long timeoutMs) {

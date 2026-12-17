@@ -118,6 +118,8 @@ public class MainActivity extends Activity {
     private final Map<String, AppInfo> videoSel = new LinkedHashMap<>();
     private final Map<String, AppInfo> smsSel = new LinkedHashMap<>();
     private final Map<String, AppInfo> callSel = new LinkedHashMap<>();
+    /** 勾选了「文件」的应用（不受应用本身是否勾选影响） */
+    private final Set<String> appFileWant = new HashSet<>();
     private int smsMsgTotal = 0, callTotal = 0;
     private int currentTab = TAB_APPS;
     private TextView[] tabViews, tabBadges;
@@ -285,6 +287,7 @@ public class MainActivity extends Activity {
         videoSel.clear();
         smsSel.clear();
         callSel.clear();
+        appFileWant.clear();
         KeepAlive.stop(this);
         showHome();
     }
@@ -323,7 +326,7 @@ public class MainActivity extends Activity {
         prefs.edit().putBoolean(which == SCREEN_RECEIVER ? "hotspot_receiver" : "hotspot_sender", !cur).apply();
         updateNetButtons();
         if (Hub.net != null) {
-            Hub.net.setMode(modeAp(which));
+            Hub.net.setMode(modeAp(which), which == SCREEN_RECEIVER);
         }
     }
 
@@ -520,6 +523,7 @@ public class MainActivity extends Activity {
         if (newSession) {
             apps.clear();
             appSel.clear();
+            appFileWant.clear();
         }
         rows.clear();
         sLogLines.clear();
@@ -588,10 +592,10 @@ public class MainActivity extends Activity {
         eng.setConflictResolver(makeConflictResolver());
         senderConnected = eng.isConnected();
 
-        // 网络管理：默认发送端连接接收端的热点（打开 WiFi 搜索 Kuaichuan）
+        // 网络管理：默认发送端连接接收端的热点（打开 WiFi 搜索 Baijuhuanji）
         if (Hub.net == null) {
             Hub.net = new NetAgent(this, makeNetListener(SCREEN_SENDER));
-            Hub.net.start(modeAp(SCREEN_SENDER));
+            Hub.net.start(modeAp(SCREEN_SENDER), false);
         } else {
             Hub.net.setListener(makeNetListener(SCREEN_SENDER));
         }
@@ -692,10 +696,7 @@ public class MainActivity extends Activity {
             for (AppInfo a : apps) {
                 if (presetFilter && a.preset) continue;
                 a.checked = !a.migrated && !a.preset && !offByDefault(a.pkg);
-                if (!a.checked) {
-                    a.withData = false;
-                    a.withFiles = false;
-                }
+                if (!a.checked) a.withData = false;
             }
             refreshChecks();
         });
@@ -755,7 +756,7 @@ public class MainActivity extends Activity {
             r.checkData.setEnabled(on);
             r.checkData.setAlpha(on ? 1f : 0.35f);
             r.checkData.setChecked(on && r.info.withData);
-            refreshRowFiles(r, on);
+            refreshRowFiles(r);
         }
         syncAppSel();
         updateSel();
@@ -765,7 +766,18 @@ public class MainActivity extends Activity {
         appSel.clear();
         for (AppInfo a : apps) {
             if (a.checked) appSel.put(a.pkg, a);
+            if (a.hasFiles && a.withFiles) appFileWant.add(a.pkg);
+            else appFileWant.remove(a.pkg);
         }
+    }
+
+    /** 应用「文件」已选中的目录数（不受应用是否勾选影响） */
+    private int appFilesSelected() {
+        int n = 0;
+        for (AppInfo a : apps) {
+            if (a.hasFiles && a.withFiles) n += a.userDirs.size();
+        }
+        return n;
     }
 
     private void updateSel() {
@@ -827,12 +839,11 @@ public class MainActivity extends Activity {
                 a.migrated = eng.isDone(pkg);
                 a.checked = !a.migrated && !a.preset && !offByDefault(pkg);
                 a.withData = false; // 默认只勾应用，数据需手动勾选
-                a.withFiles = false;
+                a.withFiles = appFileWant.contains(pkg);
                 AppInfo oldSel = appSel.get(pkg);
                 if (oldSel != null) {
                     a.checked = true;
                     a.withData = oldSel.withData;
-                    a.withFiles = oldSel.withFiles;
                 }
                 list.add(a);
             }
@@ -1035,10 +1046,7 @@ public class MainActivity extends Activity {
             final AppInfo fa = a;
             v.setOnClickListener(view -> {
                 fa.checked = !fa.checked;
-                if (!fa.checked) {
-                    fa.withData = false;
-                    fa.withFiles = false;
-                }
+                if (!fa.checked) fa.withData = false;
                 refreshRow(r);
                 syncAppSel();
                 updateSel();
@@ -1051,7 +1059,7 @@ public class MainActivity extends Activity {
                 updateSel();
             });
             r.checkFiles.setOnClickListener(view -> {
-                if (!fa.checked) return;
+                if (!fa.hasFiles) return;
                 fa.withFiles = !fa.withFiles;
                 refreshRow(r);
                 syncAppSel();
@@ -1068,16 +1076,16 @@ public class MainActivity extends Activity {
         r.checkData.setEnabled(on);
         r.checkData.setAlpha(on ? 1f : 0.35f);
         r.checkData.setChecked(on && r.info.withData);
-        refreshRowFiles(r, on);
+        refreshRowFiles(r);
     }
 
-    /** 「文件」勾选框：只有找到该应用主动保存的文件目录时才显示 */
-    private void refreshRowFiles(Row r, boolean on) {
+    /** 「文件」勾选框：只有找到该应用主动保存的文件目录时才显示；可独立于「应用」勾选 */
+    private void refreshRowFiles(Row r) {
         if (r.checkFiles == null) return;
         r.checkFiles.setVisibility(r.info.hasFiles ? View.VISIBLE : View.GONE);
-        r.checkFiles.setEnabled(on);
-        r.checkFiles.setAlpha(on ? 1f : 0.35f);
-        r.checkFiles.setChecked(on && r.info.withFiles);
+        r.checkFiles.setEnabled(r.info.hasFiles);
+        r.checkFiles.setAlpha(1f);
+        r.checkFiles.setChecked(r.info.hasFiles && r.info.withFiles);
     }
 
     /** 应用「文件」选项的候选目录（相对 /data/media/0）：常见办公 / 聊天应用的保存目录 */
@@ -1177,7 +1185,6 @@ public class MainActivity extends Activity {
             a.migrated = senderEngine != null && senderEngine.isDone(a.pkg);
             a.checked = !a.migrated && !a.preset && !offByDefault(a.pkg);
             a.withData = false;
-            a.withFiles = false;
         }
         sortApps(apps);
         syncAppSel();
@@ -1285,7 +1292,7 @@ public class MainActivity extends Activity {
 
         if (Hub.net == null) {
             Hub.net = new NetAgent(this, makeNetListener(SCREEN_SENDER));
-            Hub.net.start(modeAp(SCREEN_SENDER));
+            Hub.net.start(modeAp(SCREEN_SENDER), false);
         } else {
             Hub.net.setListener(makeNetListener(SCREEN_SENDER));
         }
@@ -1683,13 +1690,13 @@ public class MainActivity extends Activity {
 
     private int selectedCount(int tab) {
         if (tab == TAB_APPS) return appSel.size();
-        if (tab == TAB_FILES) return fileSel.size();
+        if (tab == TAB_FILES) return fileSel.size() + appFilesSelected();
         Map<String, AppInfo> m = pickerSelMap(tab);
         return m == null ? 0 : m.size();
     }
 
     private int totalSelected() {
-        return appSel.size() + fileSel.size() + wifiSel.size() + contactSel.size()
+        return appSel.size() + fileSel.size() + appFilesSelected() + wifiSel.size() + contactSel.size()
                 + audioSel.size() + imageSel.size() + videoSel.size()
                 + smsSel.size() + callSel.size();
     }
@@ -1720,7 +1727,8 @@ public class MainActivity extends Activity {
             sb.append("已选 ").append(total).append(" 项");
             List<String> parts = new ArrayList<>();
             if (!appSel.isEmpty()) parts.add("应用 " + appSel.size());
-            if (!fileSel.isEmpty()) parts.add("文件 " + fileSel.size());
+            int fileCnt = fileSel.size() + appFilesSelected();
+            if (fileCnt > 0) parts.add("文件 " + fileCnt);
             if (!wifiSel.isEmpty()) parts.add("WiFi " + wifiSel.size());
             if (!contactSel.isEmpty()) parts.add("联系人 " + contactSel.size());
             if (!audioSel.isEmpty()) parts.add("录音 " + audioSel.size());
@@ -1793,9 +1801,9 @@ public class MainActivity extends Activity {
             a.withData = true;
             list.add(a);
         }
-        // 应用「文件」：勾选的应用其主动保存目录作为一个文件夹原子加入队列
-        for (AppInfo a : appSel.values()) {
-            if (!a.checked || !a.withFiles || a.userDirs == null) continue;
+        // 应用「文件」：勾选了「文件」的应用，其主动保存目录作为文件夹原子加入队列（不要求应用本身被勾选）
+        for (AppInfo a : apps) {
+            if (!a.withFiles || !a.hasFiles || a.userDirs == null) continue;
             for (String rel : a.userDirs) {
                 boolean covered = false;
                 for (String d : dirAtoms) {
@@ -1961,7 +1969,7 @@ public class MainActivity extends Activity {
 
         if (Hub.net == null) {
             Hub.net = new NetAgent(this, makeNetListener(SCREEN_SENDER));
-            Hub.net.start(modeAp(SCREEN_SENDER));
+            Hub.net.start(modeAp(SCREEN_SENDER), false);
         } else {
             Hub.net.setListener(makeNetListener(SCREEN_SENDER));
         }
@@ -2858,7 +2866,7 @@ public class MainActivity extends Activity {
         // 网络管理：默认接收端开热点
         if (Hub.net == null) {
             Hub.net = new NetAgent(this, makeNetListener(SCREEN_RECEIVER));
-            Hub.net.start(modeAp(SCREEN_RECEIVER));
+            Hub.net.start(modeAp(SCREEN_RECEIVER), true);
         } else {
             Hub.net.setListener(makeNetListener(SCREEN_RECEIVER));
         }

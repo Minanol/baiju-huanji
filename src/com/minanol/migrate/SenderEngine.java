@@ -101,6 +101,8 @@ public class SenderEngine {
     private volatile boolean connected;
     private volatile boolean abortFlag;
     private volatile String peerIp;
+    /** 接收端上报的全部可用地址（首个是控制连接源地址），数据连接逐个尝试 */
+    private volatile List<String> peerIps = new ArrayList<>();
     private volatile int[] peerPorts;
     private volatile String peerName = "";
     private volatile ConflictResolver conflictResolver;
@@ -316,6 +318,22 @@ public class SenderEngine {
         }
     }
 
+    /** 打开到接收端的数据连接：对端可能有多个地址，逐个尝试；并绑定到能到达对端的网络（避免被路由到移动数据） */
+    private Socket openData(int port) throws Exception {
+        List<String> ips = new ArrayList<>();
+        if (peerIps != null) ips.addAll(peerIps);
+        if (ips.isEmpty() && peerIp != null && !peerIp.isEmpty()) ips.add(peerIp);
+        Exception last = null;
+        for (String ip : ips) {
+            try {
+                return NetDial.dial(ctx, ip, port, 4500);
+            } catch (Exception e) {
+                last = e;
+            }
+        }
+        throw last != null ? last : new Exception("接收端地址为空");
+    }
+
     private void sendCtrl(String json) {
         Socket c = ctrl;
         if (c == null) return;
@@ -352,22 +370,35 @@ public class SenderEngine {
                 }
                 String cmd = m.optString("cmd");
                 if ("hello".equals(cmd)) {
-                    synchronized (ctrlLock) {
-                        if (connected && ctrl != null && ctrl != s) continue;
-                    }
                     peerName = m.optString("name", "");
                     log("新设备已连上：" + peerName);
-                    setCtrl("已连接 " + peerName, false);
+                    if (!connected || ctrl == s) setCtrl("已连接 " + peerName, false);
                 } else if ("ready".equals(cmd)) {
                     JSONArray pa = m.optJSONArray("ports");
                     if (pa == null || pa.length() == 0) continue;
                     int[] ports = new int[pa.length()];
                     for (int i = 0; i < ports.length; i++) ports[i] = pa.optInt(i);
+                    // 对端地址：控制连接源地址 + 对端上报的本地地址（热点端连着 WiFi 时可能有多个网卡）
+                    List<String> ips = new ArrayList<>();
+                    if (peer != null && !peer.isEmpty()) ips.add(peer);
+                    JSONArray ipa = m.optJSONArray("ips");
+                    if (ipa != null) {
+                        for (int i = 0; i < ipa.length(); i++) {
+                            String x = ipa.optString(i, "");
+                            if (!x.isEmpty() && !ips.contains(x)) ips.add(x);
+                        }
+                    }
+                    if (ips.isEmpty() && peerIp != null && !peerIp.isEmpty()) ips.add(peerIp);
                     synchronized (ctrlLock) {
-                        if (connected && ctrl != null && ctrl != s) continue;
+                        // 新会话接管旧连接：旧连接可能已半开失效，直接关掉，避免一直以为还连着
+                        Socket old = ctrl;
+                        if (old != null && old != s) {
+                            closeQuiet(old);
+                        }
                         ctrl = s;
                         peerPorts = ports;
                         peerIp = peer;
+                        peerIps = ips;
                         connected = true;
                         becameActive = true;
                     }
@@ -743,10 +774,9 @@ public class SenderEngine {
         }
         long entries = withData ? countEntries(paths, libExcl) : 0;
         int port = peerPorts[lane % peerPorts.length];
-        Socket s = new Socket();
+        Socket s = openData(port);
         activeSockets.add(s);
         try {
-            s.connect(new InetSocketAddress(peerIp, port), 8000);
             s.setTcpNoDelay(true);
             s.setSoTimeout(60000);
             InputStream in = s.getInputStream();
@@ -1022,10 +1052,9 @@ public class SenderEngine {
 
     private Result sendSimpleOnce(int lane, String type, String label, JSONObject payload) throws Exception {
         int port = peerPorts[lane % peerPorts.length];
-        Socket s = new Socket();
+        Socket s = openData(port);
         activeSockets.add(s);
         try {
-            s.connect(new InetSocketAddress(peerIp, port), 8000);
             s.setTcpNoDelay(true);
             s.setSoTimeout(120000);
             InputStream in = s.getInputStream();
@@ -1063,10 +1092,9 @@ public class SenderEngine {
         final String rel = app.relPath;
         if (!validRel(rel)) return fail("路径异常");
         int port = peerPorts[lane % peerPorts.length];
-        Socket s = new Socket();
+        Socket s = openData(port);
         activeSockets.add(s);
         try {
-            s.connect(new InetSocketAddress(peerIp, port), 8000);
             s.setTcpNoDelay(true);
             s.setSoTimeout(60000);
             InputStream in = s.getInputStream();

@@ -86,6 +86,21 @@
             android:textSize="12sp" />
 
         <CheckBox
+            android:id="@+id/checkData"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:clickable="true"
+            android:focusable="false"
+            android:minHeight="0dp"
+            android:minWidth="0dp"
+            android:paddingLeft="4dp"
+            android:paddingRight="2dp"
+            android:paddingTop="0dp"
+            android:paddingBottom="0dp"
+            android:text="数据"
+            android:textColor="@color/sub"
+            android:textSize="12sp" />
+        <CheckBox
             android:id="@+id/checkFiles"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -102,20 +117,5 @@
             android:textSize="12sp"
             android:visibility="gone" />
 
-        <CheckBox
-            android:id="@+id/checkData"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:clickable="true"
-            android:focusable="false"
-            android:minHeight="0dp"
-            android:minWidth="0dp"
-            android:paddingLeft="4dp"
-            android:paddingRight="2dp"
-            android:paddingTop="0dp"
-            android:paddingBottom="0dp"
-            android:text="数据"
-            android:textColor="@color/sub"
-            android:textSize="12sp" />
     </LinearLayout>
 </LinearLayout>

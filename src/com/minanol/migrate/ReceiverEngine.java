@@ -430,8 +430,7 @@ public class ReceiverEngine {
                     if (found.get() || connected || !running) return;
                     Socket s = null;
                     try {
-                        s = new Socket();
-                        s.connect(new InetSocketAddress(ip, Proto.PORT_CONTROL), 350);
+                        s = NetDial.dial(ctx, ip, Proto.PORT_CONTROL, 350);
                         s.setSoTimeout(1500);
                         String line = Proto.readLine(s.getInputStream());
                         if (line != null && line.contains("\"welcome\"")) {
@@ -468,6 +467,35 @@ public class ReceiverEngine {
             s.close();
         } catch (Exception ignored) {
         }
+    }
+
+    /** 本机全部私网 IPv4（含热点网卡） */
+    private static List<String> localIpv4s() {
+        List<String> out = new ArrayList<>();
+        try {
+            Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
+            for (NetworkInterface ni : Collections.list(nis)) {
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                for (InetAddress a : Collections.list(ni.getInetAddresses())) {
+                    if (!(a instanceof Inet4Address) || a.isLoopbackAddress()) continue;
+                    String ip = a.getHostAddress();
+                    String[] q = ip.split("\\.");
+                    if (q.length != 4) continue;
+                    int p1, p2;
+                    try {
+                        p1 = Integer.parseInt(q[0]);
+                        p2 = Integer.parseInt(q[1]);
+                    } catch (Exception e) {
+                        continue;
+                    }
+                    if (p1 == 10 || (p1 == 192 && p2 == 168) || (p1 == 172 && p2 >= 16 && p2 <= 31)) {
+                        if (!out.contains(ip)) out.add(ip);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
     }
 
     private static void sleep(long ms) {
@@ -507,7 +535,8 @@ public class ReceiverEngine {
         String ip = s.getInetAddress() == null ? "" : s.getInetAddress().getHostAddress();
         try {
             s.setTcpNoDelay(true);
-            s.setSoTimeout(0); // 探测时设的 1.5s 读超时只用于读 welcome，控制连接要长期保持
+            // 发送端每 4 秒发一次心跳；16 秒没收到任何数据视为连接已失效，主动断开重新搜索
+            s.setSoTimeout(16000);
             s.setKeepAlive(true);
             InputStream in = s.getInputStream();
             OutputStream out = s.getOutputStream();
@@ -520,6 +549,10 @@ public class ReceiverEngine {
             JSONArray pa = new JSONArray();
             for (int p : Proto.PORTS_DATA) pa.put(p);
             r.put("ports", pa);
+            // 上报本机全部私网地址：热点端可能同时连着 WiFi，发送端逐个尝试，哪个通走哪个
+            JSONArray ia = new JSONArray();
+            for (String x : localIpv4s()) ia.put(x);
+            r.put("ips", ia);
             Proto.sendLine(out, r);
             ctrl = s;
             connected = true;
@@ -675,8 +708,26 @@ public class ReceiverEngine {
         // Java 的 NetworkInterface 往往看不到它；同时也不扫描家庭 WiFi 网段，避免误连到手机旧 IP。
         if (Hub.net != null && Hub.net.isApMode()) {
             String apIp = Hub.net.apIpv4();
-            if (apIp == null || !apIp.contains(".")) return out;
-            ips.add(apIp);
+            if (apIp != null && apIp.contains(".")) ips.add(apIp);
+            // 接收端开热点时，如果同步加入了发送端开的热点（同名 Baijuhuanji），对端在 STA 网段里，也要扫描
+            if (NetAgent.SSID.equals(Hub.net.staSsid())) {
+                try {
+                    String apIf = Hub.net.apInterfaceName();
+                    Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
+                    for (NetworkInterface ni : Collections.list(nis)) {
+                        if (!ni.isUp() || ni.isLoopback()) continue;
+                        String n = ni.getName() == null ? "" : ni.getName();
+                        if (skipIface(n) || (apIf != null && n.equals(apIf))) continue;
+                        for (InetAddress a : Collections.list(ni.getInetAddresses())) {
+                            if (!(a instanceof Inet4Address) || a.isLoopbackAddress()) continue;
+                            String ip = a.getHostAddress();
+                            if (!ips.contains(ip)) ips.add(ip);
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            if (ips.isEmpty()) return out;
         } else {
             try {
                 Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();

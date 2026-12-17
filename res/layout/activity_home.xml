@@ -117,7 +117,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
             android:lineSpacingExtra="4dp"
-            android:text="所有内容都走局域网直传，不经过电脑\n热点名 Kuaichuan · 密码 12345678"
+            android:text="所有内容都走局域网直传，不经过电脑\n热点名 Baijuhuanji · 密码 12345678"
             android:textColor="@color/sub"
             android:textSize="12sp" />
     </LinearLayout>

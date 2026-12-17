@@ -23,7 +23,7 @@ import java.util.regex.Pattern;
  */
 public class NetAgent {
 
-    public static final String SSID = "Kuaichuan";
+    public static final String SSID = "Baijuhuanji";
     public static final String PASS = "12345678";
 
     public interface Listener {
@@ -73,6 +73,9 @@ public class NetAgent {
     /** 热点端实际承载热点的接口名与 IPv4（连着 WiFi 时热点可能在 ap0 / wlan2 等副接口上） */
     private volatile String apIface = "";
     private volatile String apIp = "";
+    /** 热点端同时作为 WiFi 端搜索对端热点（收端默认：直接开热点，WiFi 已打开时同步搜索 Baijuhuanji 并握手） */
+    private volatile boolean followSta;
+    private volatile String followNote = "";
     private final List<String> logBuf = new ArrayList<>();
 
     public NetAgent(Context c, Listener l) {
@@ -106,6 +109,13 @@ public class NetAgent {
     /** 当前是否处于「本机开热点」模式 */
     public boolean isApMode() {
         return running && asAp;
+    }
+
+    /** 本机 WiFi（STA）当前连着的网络名；未连接 / WiFi 关闭返回空字符串 */
+    public String staSsid() {
+        if (!running) return "";
+        String s = curStaSsid();
+        return s == null ? "" : s;
     }
 
     /** 本机热点接口名（热点未开启时为空） */
@@ -161,16 +171,26 @@ public class NetAgent {
         if (r.equals(peerRate)) return;
         boolean had = peerRate != null && !peerRate.isEmpty();
         peerRate = r;
-        String base = apBaseState;
-        if (base == null) return;
+        if (apBaseState == null) return;
         if (r.isEmpty()) {
             if (had) log("设备已断开");
-            setState(base, true);
         } else {
             if (!had) log("设备已连接 · 握手速率 " + r + " Mbps");
             else log("握手速率 " + r + " Mbps");
-            setState(base + "\n已连接 · 握手速率 " + r + " Mbps", true);
         }
+        recomputeApState();
+    }
+
+    /** 热点状态文本 = 热点信息 + 同时连接的 WiFi 热点（如有） + 对端握手速率（如有） */
+    private void recomputeApState() {
+        String base = apBaseState;
+        if (base == null) return;
+        StringBuilder sb = new StringBuilder(base);
+        String fn = followNote;
+        if (fn != null && !fn.isEmpty()) sb.append("\n").append(fn);
+        String pr = peerRate;
+        if (pr != null && !pr.isEmpty()) sb.append("\n已连接 · 握手速率 ").append(pr).append(" Mbps");
+        setState(sb.toString(), true);
     }
 
     private void ui(Runnable r) {
@@ -197,14 +217,16 @@ public class NetAgent {
     }
 
     // ------------------------------------------------------------------ 对外控制
-    public void start(final boolean openHotspot) {
+    public void start(final boolean openHotspot, final boolean alsoFollow) {
         running = true;
         asAp = openHotspot;
+        followSta = openHotspot && alsoFollow;
         clientRate = "";
         peerRate = "";
         apBaseState = null;
         apIface = "";
         apIp = "";
+        followNote = "";
         final int g = ++gen;
         WORKER.execute(() -> {
             if (g != gen || !running) return;
@@ -215,14 +237,16 @@ public class NetAgent {
         });
     }
 
-    public void setMode(final boolean openHotspot) {
+    public void setMode(final boolean openHotspot, final boolean alsoFollow) {
         if (!running) return;
         asAp = openHotspot;
+        followSta = openHotspot && alsoFollow;
         clientRate = "";
         peerRate = "";
         apBaseState = null;
         apIface = "";
         apIp = "";
+        followNote = "";
         final int g = ++gen;
         ready = false;
         log(openHotspot ? "切换为：本机开热点" : "切换为：本机连接热点");
@@ -240,6 +264,8 @@ public class NetAgent {
         running = false;
         gen++;
         ready = false;
+        followSta = false;
+        followNote = "";
         clientRate = "";
         peerRate = "";
         apBaseState = null;
@@ -524,11 +550,8 @@ public class NetAgent {
                         // 这个配置会把原 WiFi / 热点顶掉：撤销，换另一个频段，保证用户不断网
                         Root.exec("cmd wifi stop-softap", 20);
                         sleep(700);
-                        if (!isWifiEnabled()) {
-                            Root.exec("cmd wifi set-wifi-enabled enabled", 30);
-                            sleep(1200);
-                        }
-                        if (prevStaSsid != null) waitStaSsid(prevStaSsid, 8000);
+                        // 不主动开关 WiFi：等系统自行恢复原来的 WiFi 连接
+                        if (prevStaSsid != null && isWifiEnabled()) waitStaSsid(prevStaSsid, 8000);
                         ti = next - 1;
                         continue;
                     }
@@ -553,6 +576,7 @@ public class NetAgent {
                         + (ip.isEmpty() ? "" : " · " + ip);
                 apBaseState = baseState;
                 setState(baseState, true);
+                if (followSta) startFollow(g);
                 return;
             }
             Root.exec("cmd wifi stop-softap", 20);
@@ -765,6 +789,72 @@ public class NetAgent {
                 sleep(500);
             }
         }
+    }
+
+    // ------------------------------------------------------------------ 热点端同时做 WiFi 端
+    /**
+     * 收端直接开热点，同时在 WiFi 已打开的情况下同步搜索对端的热点（同名 Baijuhuanji）。
+     * 不主动打开也不关闭 WiFi：WiFi 关着就只用热点。
+     */
+    private void startFollow(final int g) {
+        Thread t = new Thread(() -> {
+            try {
+                followLoop(g);
+            } catch (Exception ignored) {
+            }
+        }, "sta-follow");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void followLoop(final int g) {
+        if (!isCurrent(g) || !followSta) return;
+        if (!isWifiEnabled()) {
+            log("WiFi 未开启，仅使用热点");
+            return;
+        }
+        boolean existed = networkExisted();
+        long lastTry = 0;
+        boolean sawHotspot = false;
+        while (isCurrent(g) && followSta) {
+            if (connectedToOurAp()) {
+                if (!existed) prefs.edit().putBoolean(P_CLIENT_ADDED, true).apply();
+                String rate = linkSpeedMbps();
+                clientRate = rate;
+                String note = "已同时连接热点 " + SSID + (rate.isEmpty() ? "" : " · 握手速率 " + rate + " Mbps");
+                if (!note.equals(followNote)) {
+                    followNote = note;
+                    // 已改由 STA 加入对端热点，之前的对端握手速率信息已失效
+                    peerRate = "";
+                    log(note);
+                    recomputeApState();
+                }
+                sleep(2500);
+                continue;
+            }
+            if (!followNote.isEmpty()) {
+                followNote = "";
+                clientRate = "";
+                recomputeApState();
+            }
+            long now = System.currentTimeMillis();
+            if (now - lastTry > 4000) {
+                lastTry = now;
+                Root.exec("cmd wifi start-scan", 20);
+                sleep(1600);
+                if (!isCurrent(g) || !followSta) return;
+                Root.Res sr = Root.exec("cmd wifi list-scan-results 2>/dev/null", 20);
+                if (sr.out.contains(SSID)) {
+                    if (!sawHotspot) {
+                        sawHotspot = true;
+                        log("发现热点 " + SSID + "，尝试连接…");
+                    }
+                    Root.exec("cmd wifi connect-network " + SSID + " wpa2 " + PASS, 30);
+                }
+            }
+            sleep(1500);
+        }
+        followNote = "";
     }
 
     private void waitManualOrConnected(int g) {

@@ -562,9 +562,15 @@ public class NetAgent {
                 apIp = ip;
                 String detail = describeAp(infoOr(info));
                 boolean wifiKept = wifiWasOn && isWifiEnabled() && curStaSsid() != null;
-                log("热点已开启：" + SSID + " · " + detail + (wifiKept ? " · WiFi 保持在线" : ""));
+                int apFreq = freqOfInfo(info);
+                int staFreq = wifiKept ? curStaFreqMhz() : 0;
+                boolean sameBand = apFreq > 0 && staFreq > 0 && ((apFreq >= 4900) == (staFreq >= 4900));
+                String limitTip = sameBand ? "当前 WiFi 与热点同频，速度受限" : "";
+                log("热点已开启：" + SSID + " · " + detail + (wifiKept ? " · WiFi 保持在线" : "")
+                        + (limitTip.isEmpty() ? "" : " · " + limitTip));
                 String baseState = "热点 " + SSID + " · 密码 " + PASS + "\n" + detail
-                        + (ip.isEmpty() ? "" : " · " + ip);
+                        + (ip.isEmpty() ? "" : " · " + ip)
+                        + (limitTip.isEmpty() ? "" : "\n" + limitTip);
                 apBaseState = baseState;
                 setState(baseState, true);
                 if (followSta) startFollow(g);
@@ -594,6 +600,32 @@ public class NetAgent {
         Root.Res r = Root.exec("cmd wifi status 2>/dev/null | grep -m1 'Wifi is connected to'", 20);
         Matcher m = Pattern.compile("Wifi is connected to \"(.*)\"").matcher(r.out.trim());
         return m.find() ? m.group(1) : null;
+    }
+
+    /** 从 SoftApInfo 中解析热点频率（MHz） */
+    private static int freqOfInfo(String info) {
+        if (info == null) return 0;
+        Matcher m = Pattern.compile("frequency=\\s*(\\d+)").matcher(info);
+        if (m.find()) {
+            try {
+                return Integer.parseInt(m.group(1));
+            } catch (Exception ignored) {
+            }
+        }
+        return 0;
+    }
+
+    /** 当前 WiFi 连接频率（MHz），未连接返回 0 */
+    private static int curStaFreqMhz() {
+        Root.Res r = Root.exec("cmd wifi status 2>/dev/null | grep -m1 'Frequency:'", 20);
+        Matcher m = Pattern.compile("Frequency:\\s*(\\d+)MHz").matcher(r.out);
+        if (m.find()) {
+            try {
+                return Integer.parseInt(m.group(1));
+            } catch (Exception ignored) {
+            }
+        }
+        return 0;
     }
 
     private void waitStaSsid(String ssid, long timeoutMs) {

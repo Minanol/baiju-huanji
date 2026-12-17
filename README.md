@@ -107,6 +107,7 @@ bash build.sh
     ├── SenderEngine.java        # 发送端：热点发现、应用/文件传输、MD5 校验、冲突询问
     ├── ReceiverEngine.java      # 接收端：控制通道、落盘恢复、权限上下文修正
     ├── NetAgent.java            # 热点 / WiFi 管理与速率获取
+    ├── NetDial.java             # 数据连接绑定到可达对端的网络
     ├── KeepAlive.java           # 前台服务、通知、WakeLock 保活
     ├── MigrateService.java      # 前台服务实现
     ├── AppInfo.java             # 应用信息模型与安装包/数据扫描

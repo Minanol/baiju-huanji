@@ -447,7 +447,14 @@ public class SenderEngine {
         doneBytes.set(0);
         doneCount.set(0);
         failCount.set(0);
-        batchFile = !apps.isEmpty() && apps.get(0).isFile;
+        boolean anyItem = false;
+        for (AppInfo a : apps) {
+            if (a.isFile || (a.type != null && !"app".equals(a.type))) {
+                anyItem = true;
+                break;
+            }
+        }
+        batchFile = anyItem;
         long total = 0;
         for (AppInfo a : apps) {
             if (a.isFile) {
@@ -587,7 +594,7 @@ public class SenderEngine {
                 doneCount.incrementAndGet();
                 doneBytes.addAndGet(bytes);
                 final boolean ver = verified && connected && ctrl != null;
-                if (ver && !app.isFile) {
+                if (ver && !app.isFile && "app".equals(app.type)) {
                     // 应用：握手在、MD5 一致，才记「已传过」（仅本次运行周期有效）；同时持久记录以避免下次默认勾选
                     SESSION_VERIFIED.add(app.pkg);
                     prefs.edit().putBoolean("done_" + app.pkg, true).apply();
@@ -597,7 +604,7 @@ public class SenderEngine {
                     m2 += " · " + secs + "s";
                     if (bytes >= 1048576L) m2 += " · 平均 " + String.format(Locale.US, "%.1f", bytes / 1048576.0 / secs) + " MiB/s";
                 }
-                if (ver && !m2.contains("MD5")) m2 += " · MD5一致";
+                if (ver && "app".equals(app.type) && !m2.contains("MD5")) m2 += " · MD5一致";
                 final String m = m2;
                 final String line = "✓ [" + doneCount.get() + "/" + totalCount + "] " + app.label + " · " + m;
                 ui(() -> listener.onAppState(app.pkg, app.label, ST_OK, m));
@@ -717,6 +724,8 @@ public class SenderEngine {
 
     // ------------------------------------------------------------------ 单应用
     private Result sendOne(int lane, AppInfo app) throws Exception {
+        if ("wifi".equals(app.type)) return sendSimple(lane, app, "wifi");
+        if ("contact".equals(app.type)) return sendSimple(lane, app, "contact");
         if (app.isFile) return sendOneFile(lane, app);
         final String pkg = app.pkg;
         final boolean withData = app.withData;
@@ -965,6 +974,44 @@ public class SenderEngine {
             if (seg.isEmpty() || seg.equals(".") || seg.equals("..")) return false;
         }
         return true;
+    }
+
+    /** WiFi / 联系人等小数据项：通过数据通道发一条 JSON，接收端处理后回执 */
+    private Result sendSimple(int lane, AppInfo app, String type) throws Exception {
+        int port = peerPorts[lane % peerPorts.length];
+        Socket s = new Socket();
+        activeSockets.add(s);
+        try {
+            s.connect(new InetSocketAddress(peerIp, port), 8000);
+            s.setTcpNoDelay(true);
+            s.setSoTimeout(120000);
+            InputStream in = s.getInputStream();
+            OutputStream out = s.getOutputStream();
+            JSONObject h = new JSONObject();
+            h.put("cmd", "hello");
+            h.put("type", type);
+            h.put("label", app.label);
+            h.put("payload", app.extra == null ? new JSONObject() : app.extra);
+            Proto.sendLine(out, h);
+            String line = Proto.readLine(in);
+            if (line == null) return fail("接收端无响应");
+            JSONObject rep = new JSONObject(line);
+            if (rep.has("error")) return fail(rep.optString("error"));
+            if (!rep.optBoolean("ok")) return fail(rep.optString("msg", "接收端处理失败"));
+            if (!connected || ctrl == null) return fail("握手已断开");
+            Result r = new Result();
+            r.ok = true;
+            r.verified = true;
+            r.bytes = rep.optLong("bytes", 0);
+            r.msg = rep.optString("msg", "已完成");
+            return r;
+        } finally {
+            activeSockets.remove(s);
+            try {
+                s.close();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     /** 文件 / 文件夹原子：整棵目录树 / 单个文件直接 tar 过去，接收端按原相对路径落盘 */

@@ -1,7 +1,11 @@
 package com.minanol.migrate;
 
+import android.Manifest;
+import android.content.ContentProviderOperation;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.os.Build;
+import android.provider.ContactsContract;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -727,6 +731,126 @@ public class ReceiverEngine {
         return true;
     }
 
+    /** WiFi / 联系人：JSON 小数据项，直接交给系统服务处理并回执 */
+    private void handleSimpleLane(Socket s, JSONObject h, InputStream in, OutputStream out, boolean wifi) {
+        String label = h.optString("label", wifi ? "WiFi" : "联系人");
+        String key = (wifi ? "wifi:" : "contact:") + label + ":" + System.nanoTime();
+        boolean ok = false;
+        String msg = "未知错误";
+        boolean started = false;
+        try {
+            AppStat st = new AppStat();
+            st.label = label;
+            st.estB = 0;
+            st.lastMs = System.currentTimeMillis();
+            active.put(key, st);
+            started = true;
+            log("▶ " + label);
+            pushSnapshot();
+            JSONObject payload = h.optJSONObject("payload");
+            if (payload == null) throw new IOException("数据为空");
+            if (wifi) {
+                msg = importWifi(payload);
+            } else {
+                msg = importContact(payload);
+            }
+            ok = true;
+            JSONObject res = new JSONObject();
+            res.put("ok", true);
+            res.put("bytes", 0);
+            res.put("msg", msg);
+            Proto.sendLine(out, res);
+        } catch (Exception e) {
+            msg = e.getMessage() == null ? e.toString() : e.getMessage();
+            try {
+                Proto.sendLine(s.getOutputStream(), errObj(msg));
+            } catch (Exception ignored) {
+            }
+        } finally {
+            if (started) {
+                active.remove(key);
+                if (ok) doneApps.incrementAndGet();
+                else if (label != null && !label.isEmpty()) failedLabels.add(label);
+                log((ok ? "✓ " : "✗ ") + label + " · " + msg);
+                pushSnapshot();
+            }
+        }
+    }
+
+    private String importWifi(JSONObject p) throws Exception {
+        String ssid = p.optString("ssid", "");
+        String password = p.optString("password", "");
+        String sec = p.optString("security", "wpa2");
+        boolean hidden = p.optBoolean("hidden", false);
+        if (ssid.isEmpty() || ssid.length() > 64 || ssid.indexOf('\n') >= 0 || ssid.indexOf('\r') >= 0)
+            throw new IOException("WiFi 名称异常");
+        if (!sec.matches("open|owe|wpa2|wpa3|wep")) throw new IOException("不支持的安全类型");
+        boolean needPass = !("open".equals(sec) || "owe".equals(sec));
+        if (needPass && (password.isEmpty() || password.length() > 64 || password.indexOf('\n') >= 0))
+            throw new IOException("WiFi 密码异常");
+        if (password.indexOf('\n') >= 0 || password.indexOf('\r') >= 0) throw new IOException("WiFi 密码异常");
+        String cmd = "cmd wifi add-network " + shq(ssid) + " " + sec;
+        if (needPass) cmd += " " + shq(password);
+        if (hidden) cmd += " -h";
+        Root.Res r = Root.exec(cmd + " 2>&1", 40);
+        if (r.rc != 0) {
+            String err = Proto.tail((r.out + " " + r.err).trim(), 140);
+            throw new IOException("导入失败" + (err.isEmpty() ? "" : "：" + err));
+        }
+        return "已保存到本机 WiFi";
+    }
+
+    private String importContact(JSONObject p) throws Exception {
+        String name = p.optString("name", "").trim();
+        JSONArray phones = p.optJSONArray("phones");
+        int phoneCount = 0;
+        if (phones != null) {
+            for (int i = 0; i < phones.length(); i++) {
+                if (!phones.optString(i, "").trim().isEmpty()) phoneCount++;
+            }
+        }
+        if (name.isEmpty() && phoneCount == 0) throw new IOException("联系人信息为空");
+        if (ctx.checkSelfPermission(Manifest.permission.WRITE_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            Root.exec("pm grant " + ctx.getPackageName() + " android.permission.WRITE_CONTACTS", 20);
+        }
+        if (ctx.checkSelfPermission(Manifest.permission.WRITE_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            throw new IOException("缺少联系人写入权限");
+        }
+        ArrayList<ContentProviderOperation> ops = new ArrayList<>();
+        ops.add(ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
+                .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, null)
+                .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, null)
+                .build());
+        if (!name.isEmpty()) {
+            ops.add(ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                    .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                    .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
+                    .withValue(ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME, name)
+                    .build());
+        }
+        if (phones != null) {
+            for (int i = 0; i < phones.length(); i++) {
+                String num = phones.optString(i, "").trim();
+                if (num.isEmpty()) continue;
+                ops.add(ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                        .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
+                        .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, num)
+                        .withValue(ContactsContract.CommonDataKinds.Phone.TYPE, ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE)
+                        .build());
+            }
+        }
+        if (ops.size() <= 1) throw new IOException("联系人信息为空");
+        try {
+            ctx.getContentResolver().applyBatch(ContactsContract.AUTHORITY, ops);
+        } catch (SecurityException se) {
+            throw new IOException("缺少联系人写入权限");
+        } catch (Exception e) {
+            throw new IOException("写入失败：" + Proto.tail(String.valueOf(e.getMessage()), 100));
+        }
+        return phoneCount > 0 ? "已保存 · " + phoneCount + " 个号码" : "已保存";
+    }
+
     /** 文件 / 文件夹原子：按原相对路径落盘到 /data/media/0，文件夹包含整棵目录树 */
     private void handleFileLane(Socket s, JSONObject h, InputStream in, OutputStream out) {
         String rel = h.optString("path", "");
@@ -895,8 +1019,13 @@ public class ReceiverEngine {
             String line = Proto.readLine(in);
             if (line == null) return;
             JSONObject h = new JSONObject(line);
-            if ("file".equals(h.optString("type", ""))) {
+            String htype = h.optString("type", "");
+            if ("file".equals(htype)) {
                 handleFileLane(s, h, in, out);
+                return;
+            }
+            if ("wifi".equals(htype) || "contact".equals(htype)) {
+                handleSimpleLane(s, h, in, out, "wifi".equals(htype));
                 return;
             }
             pkg = h.optString("pkg", "");

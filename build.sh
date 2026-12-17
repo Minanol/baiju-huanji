@@ -18,7 +18,7 @@ if [ -n "$JAVA_HOME" ]; then
 else
   JAVA="java"; JAVAC="javac"; JAR="jar"; KEYTOOL="keytool"
 fi
-VERSION="1.11"
+VERSION="1.12"
 NAME="BaijuHuanji"
 
 cd "$PROJ"
@@ -31,7 +31,7 @@ echo "[1/6] aapt2 compile"
 echo "[2/6] aapt2 link"
 "$BT/aapt2.exe" link -o out/base.apk -I "$AJAR" --manifest AndroidManifest.xml -R out/res.zip \
   --java gen --auto-add-overlay --min-sdk-version 24 --target-sdk-version 34 \
-  --version-code 12 --version-name "$VERSION"
+  --version-code 13 --version-name "$VERSION"
 
 echo "[3/6] javac"
 find src gen -name "*.java" > out/sources.txt

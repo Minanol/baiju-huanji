@@ -7,24 +7,34 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Build;
+import android.provider.ContactsContract;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.text.Collator;
 import java.util.ArrayList;
@@ -37,12 +47,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 public class MainActivity extends Activity {
 
-    private static final int SCREEN_HOME = 0, SCREEN_SENDER = 1, SCREEN_RECEIVER = 2, SCREEN_FILES = 3;
+    private static final int SCREEN_HOME = 0, SCREEN_SENDER = 1, SCREEN_RECEIVER = 2, SCREEN_FILES = 3, SCREEN_PICKER = 4;
+    private static final int TAB_APPS = 0, TAB_FILES = 1, TAB_WIFI = 2, TAB_CONTACTS = 3, TAB_AUDIO = 4, TAB_IMAGES = 5, TAB_VIDEOS = 6;
+    private static final String[] TAB_LABELS = {"传应用", "传文件", "传WiFi", "联系人", "传录音", "传图片", "传视频"};
     private static final int LIST = 0, RUNNING = 1, FINISHED = 2;
 
     private static final int SORT_ALPHA = 0, SORT_SIZE = 1, SORT_TYPE = 2, SORT_TIME = 3;
@@ -93,6 +107,71 @@ public class MainActivity extends Activity {
     private final Map<String, Long> dirSizeCache = new HashMap<>();
     private TextView fPath, fClear, fSortAlpha, fSortSize, fSortType, fSortTime;
     private LinearLayout fPathBar, fFileHeader;
+
+    // ---------------- 统一传输队列与分类选择
+    private final Map<String, AppInfo> appSel = new LinkedHashMap<>();
+    private final Map<String, AppInfo> wifiSel = new LinkedHashMap<>();
+    private final Map<String, AppInfo> contactSel = new LinkedHashMap<>();
+    private final Map<String, AppInfo> audioSel = new LinkedHashMap<>();
+    private final Map<String, AppInfo> imageSel = new LinkedHashMap<>();
+    private final Map<String, AppInfo> videoSel = new LinkedHashMap<>();
+    private int currentTab = TAB_APPS;
+    private TextView[] tabViews, tabBadges;
+
+    // ---------------- picker state (WiFi / 联系人 / 录音 / 图片 / 视频)
+    private int pickerTab = TAB_AUDIO;
+    private int pickSort = 0;
+    private int pickLoadSeq = 0;
+    private final List<PickItem> allPickItems = new ArrayList<>();
+    private final List<PickItem> pickRows = new ArrayList<>();
+    private PickAdapter pickAdapter;
+    private TextView pickerTitle, pickHint, btnPickAll, btnPickNone, btnPickSort1, btnPickSort2;
+    private View pickTools, tabScroll;
+    private ListView pickList;
+
+    private static class PickItem {
+        String key, title, baseSub = "", sub = "", folder = "";
+        long size = 0, mtime = 0;
+        boolean header = false;
+        AppInfo payload;
+    }
+
+    private static class ContactAcc {
+        String id = "", name = "";
+        final List<String> phones = new ArrayList<>();
+    }
+
+    private class PickAdapter extends BaseAdapter {
+        public int getCount() { return pickRows.size(); }
+        public Object getItem(int i) { return pickRows.get(i); }
+        public long getItemId(int i) { return i; }
+        public int getViewTypeCount() { return 2; }
+        public int getItemViewType(int i) { return pickRows.get(i).header ? 1 : 0; }
+        public boolean areAllItemsEnabled() { return false; }
+        public boolean isEnabled(int i) { return !pickRows.get(i).header; }
+
+        public View getView(int pos, View convertView, ViewGroup parent) {
+            PickItem it = pickRows.get(pos);
+            LayoutInflater inf = LayoutInflater.from(MainActivity.this);
+            if (it.header) {
+                View hv = (convertView != null && convertView.findViewById(R.id.groupTitle) != null)
+                        ? convertView : inf.inflate(R.layout.item_group, parent, false);
+                ((TextView) hv.findViewById(R.id.groupTitle)).setText(it.title);
+                return hv;
+            }
+            View v = (convertView != null && convertView.findViewById(R.id.pickName) != null)
+                    ? convertView : inf.inflate(R.layout.item_pick, parent, false);
+            TextView nm = v.findViewById(R.id.pickName);
+            TextView sb = v.findViewById(R.id.pickSub);
+            CheckBox cb = v.findViewById(R.id.checkPick);
+            nm.setText(it.title);
+            String sub = it.baseSub != null && !it.baseSub.isEmpty() ? it.baseSub : it.sub;
+            sb.setText(sub);
+            Map<String, AppInfo> sel = pickerSelMap(pickerTab);
+            cb.setChecked(sel != null && sel.containsKey(it.key));
+            return v;
+        }
+    }
 
     private static class FileItem {
         String relPath, name;
@@ -153,7 +232,7 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (screen == SCREEN_FILES) {
+        if (screen == SCREEN_FILES || screen == SCREEN_PICKER) {
             showSender();
         } else if (screen != SCREEN_HOME) {
             goHome();
@@ -178,6 +257,14 @@ public class MainActivity extends Activity {
         Hub.sender = null;
         Hub.receiver = null;
         Hub.senderFileMode = false;
+        Hub.senderTab = 0;
+        appSel.clear();
+        fileSel.clear();
+        wifiSel.clear();
+        contactSel.clear();
+        audioSel.clear();
+        imageSel.clear();
+        videoSel.clear();
         KeepAlive.stop(this);
         showHome();
     }
@@ -189,13 +276,13 @@ public class MainActivity extends Activity {
     }
 
     private boolean onSenderUi(int which) {
-        if (which == SCREEN_SENDER) return screen == SCREEN_SENDER || screen == SCREEN_FILES;
+        if (which == SCREEN_SENDER) return screen == SCREEN_SENDER || screen == SCREEN_FILES || screen == SCREEN_PICKER;
         return screen == which;
     }
 
     private void updateNetButtons() {
         boolean sAp = modeAp(SCREEN_SENDER), rAp = modeAp(SCREEN_RECEIVER);
-        if (sNetBtn != null && (screen == SCREEN_SENDER || screen == SCREEN_FILES)) {
+        if (sNetBtn != null && (screen == SCREEN_SENDER || screen == SCREEN_FILES || screen == SCREEN_PICKER)) {
             sNetBtn.setText(sAp ? "改由对方开热点" : "改由本机开热点");
         }
         if (rNetBtn != null && screen == SCREEN_RECEIVER) {
@@ -260,7 +347,8 @@ public class MainActivity extends Activity {
     private void showHome() {
         // 后台还有传输在跑：直接回到对应的传输界面
         if (Hub.sender != null) {
-            if (Hub.senderFileMode) showFiles();
+            if (Hub.senderTab >= TAB_WIFI) showPicker(Hub.senderTab);
+            else if (Hub.senderTab == TAB_FILES) showFiles();
             else showSender();
             return;
         }
@@ -286,6 +374,14 @@ public class MainActivity extends Activity {
         fClear = null;
         fPathBar = null;
         fFileHeader = null;
+        pickList = null;
+        pickAdapter = null;
+        pickTools = null;
+        tabScroll = null;
+        pickerTitle = null;
+        pickHint = null;
+        tabViews = null;
+        tabBadges = null;
         setContentView(R.layout.activity_home);
         final TextView rootDot = findViewById(R.id.rootDot);
         final TextView rootStatus = findViewById(R.id.rootStatus);
@@ -375,6 +471,10 @@ public class MainActivity extends Activity {
             Root.Res r = Root.exec("id", 60);
             final boolean ok = r.out.contains("uid=0");
             rootOk = ok;
+            if (ok) {
+                Root.exec("pm grant " + getPackageName() + " android.permission.READ_CONTACTS; "
+                        + "pm grant " + getPackageName() + " android.permission.WRITE_CONTACTS", 30);
+            }
             ui.post(() -> {
                 if (screen != SCREEN_HOME) return;
                 if (ok) {
@@ -392,13 +492,19 @@ public class MainActivity extends Activity {
     private void showSender() {
         screen = SCREEN_SENDER;
         Hub.senderFileMode = false;
+        Hub.senderTab = TAB_APPS;
         senderConnected = false;
-        apps.clear();
+        boolean newSession = Hub.sender == null;
+        if (newSession) {
+            apps.clear();
+            appSel.clear();
+        }
         rows.clear();
         sLogLines.clear();
         setContentView(R.layout.activity_sender);
         bindSenderViews();
         bindNetBar(SCREEN_SENDER);
+        buildTabs(TAB_APPS);
 
         final SenderEngine[] ref = new SenderEngine[1];
         final SenderEngine.Listener l = new SenderEngine.Listener() {
@@ -497,7 +603,11 @@ public class MainActivity extends Activity {
             } else {
                 sStatus.setText(senderConnected ? "已连接 · 可以开始传输" : "等待新设备连接…");
                 sStart.setText("开始传输");
-                loadApps(eng);
+                if (apps.isEmpty()) loadApps(eng);
+                else {
+                    rebuildList();
+                    updateSel();
+                }
             }
             eng.setListener(l);
             eng.resync();
@@ -523,19 +633,6 @@ public class MainActivity extends Activity {
         sPresetBtn = findViewById(R.id.btnPreset);
         fSortAlpha = null;
         fSortSize = null;
-        TextView tabApps = findViewById(R.id.btnApps);
-        TextView tabFiles = findViewById(R.id.btnFiles);
-        styleChip(tabApps, true, 0xFF34D399);
-        styleChip(tabFiles, false, 0xFF34D399);
-        tabApps.setOnClickListener(v -> {
-        });
-        tabFiles.setOnClickListener(v -> {
-            if (senderState == RUNNING) {
-                Toast.makeText(this, "传输中不能切换", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            showFiles();
-        });
         sSortAlpha.setOnClickListener(v -> setSortMode(SORT_ALPHA));
         sSortSize.setOnClickListener(v -> setSortMode(SORT_SIZE));
         sPresetBtn.setOnClickListener(v -> {
@@ -578,9 +675,9 @@ public class MainActivity extends Activity {
         updateUnfinishedBtn();
         sStart.setOnClickListener(v -> {
             if (senderState == LIST) {
-                startTransfer();
+                startUnifiedTransfer();
             } else if (senderState == FINISHED) {
-                backToList();
+                returnToCurrentList();
             }
         });
         updateSortButtons();
@@ -632,36 +729,19 @@ public class MainActivity extends Activity {
             r.checkData.setAlpha(on ? 1f : 0.35f);
             r.checkData.setChecked(on && r.info.withData);
         }
+        syncAppSel();
         updateSel();
     }
 
-    private void updateSel() {
-        if (sSel == null || screen != SCREEN_SENDER) return;
-        if (senderState != LIST) return;
-        int n = 0, visible = 0, nd = 0;
-        long kb = 0;
+    private void syncAppSel() {
+        appSel.clear();
         for (AppInfo a : apps) {
-            if (presetFilter && a.preset) continue;
-            visible++;
-            if (a.checked) {
-                n++;
-                if (a.withData) {
-                    nd++;
-                    if (a.sizeKb > 0) kb += a.sizeKb;
-                }
-            }
+            if (a.checked) appSel.put(a.pkg, a);
         }
-        String head;
-        if (visible == 0) {
-            head = "没有可传的应用";
-        } else if (n == 0) {
-            head = "选要传的应用";
-        } else {
-            head = "已选 " + n + " 个" + (nd > 0 ? " · 数据 " + Proto.fmt(kb * 1024) : " · 仅应用");
-        }
-        if (!senderConnected) head += "\n等待新设备连接…";
-        sSel.setText(head);
-        sStart.setEnabled(senderConnected && n > 0 && senderState == LIST);
+    }
+
+    private void updateSel() {
+        refreshFooter();
     }
 
     // ---------------- 应用列表加载
@@ -719,6 +799,11 @@ public class MainActivity extends Activity {
                 a.migrated = eng.isDone(pkg);
                 a.checked = !a.migrated && !a.preset && !offByDefault(pkg);
                 a.withData = false; // 默认只勾应用，数据需手动勾选
+                AppInfo oldSel = appSel.get(pkg);
+                if (oldSel != null) {
+                    a.checked = true;
+                    a.withData = oldSel.withData;
+                }
                 list.add(a);
             }
             ui.post(() -> {
@@ -726,6 +811,7 @@ public class MainActivity extends Activity {
                 apps.clear();
                 apps.addAll(list);
                 sortApps(apps);
+                syncAppSel();
                 rebuildList();
                 updateSel();
             });
@@ -888,12 +974,14 @@ public class MainActivity extends Activity {
                 fa.checked = !fa.checked;
                 if (!fa.checked) fa.withData = false;
                 refreshRow(r);
+                syncAppSel();
                 updateSel();
             });
             r.checkData.setOnClickListener(view -> {
                 if (!fa.checked) return;
                 fa.withData = !fa.withData;
                 refreshRow(r);
+                syncAppSel();
                 updateSel();
             });
             rows.put(a.pkg, r);
@@ -960,6 +1048,7 @@ public class MainActivity extends Activity {
             a.withData = false;
         }
         sortApps(apps);
+        syncAppSel();
         rebuildList();
         updateSel();
     }
@@ -992,14 +1081,15 @@ public class MainActivity extends Activity {
     private void showFiles() {
         screen = SCREEN_FILES;
         Hub.senderFileMode = true;
+        Hub.senderTab = TAB_FILES;
         senderConnected = false;
         sLogLines.clear();
-        fileSel.clear();
         curDir = "";
         fileItems.clear();
         setContentView(R.layout.activity_files);
         bindFileViews();
         bindNetBar(SCREEN_SENDER);
+        buildTabs(TAB_FILES);
 
         final SenderEngine[] ref = new SenderEngine[1];
         final SenderEngine.Listener l = new SenderEngine.Listener() {
@@ -1120,19 +1210,6 @@ public class MainActivity extends Activity {
         fSortSize = findViewById(R.id.btnSortSize);
         fSortType = findViewById(R.id.btnSortType);
         fSortTime = findViewById(R.id.btnSortTime);
-        TextView tabApps = findViewById(R.id.btnApps);
-        TextView tabFiles = findViewById(R.id.btnFiles);
-        styleChip(tabApps, false, 0xFF34D399);
-        styleChip(tabFiles, true, 0xFF34D399);
-        tabApps.setOnClickListener(v -> {
-            if (senderState == RUNNING) {
-                Toast.makeText(this, "传输中不能切换", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            showSender();
-        });
-        tabFiles.setOnClickListener(v -> {
-        });
         fSortAlpha.setOnClickListener(v -> setFileSortMode(SORT_ALPHA));
         fSortSize.setOnClickListener(v -> setFileSortMode(SORT_SIZE));
         fSortType.setOnClickListener(v -> setFileSortMode(SORT_TYPE));
@@ -1150,8 +1227,8 @@ public class MainActivity extends Activity {
             updateFileSel();
         });
         sStart.setOnClickListener(v -> {
-            if (senderState == LIST) startFileTransfer();
-            else if (senderState == FINISHED) backToFiles();
+            if (senderState == LIST) startUnifiedTransfer();
+            else if (senderState == FINISHED) returnToCurrentList();
         });
     }
 
@@ -1338,6 +1415,12 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static String fmtTime(long sec) {
+        if (sec <= 0) return "";
+        return new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+                .format(new java.util.Date(sec * 1000L));
+    }
+
     private static String fileSubText(FileItem it) {
         String base;
         if (it.isDir) {
@@ -1345,10 +1428,7 @@ public class MainActivity extends Activity {
         } else {
             base = Proto.fmt(it.size);
         }
-        if (it.mtime > 0) {
-            base += " · " + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
-                    .format(new java.util.Date(it.mtime * 1000L));
-        }
+        if (it.mtime > 0) base += " · " + fmtTime(it.mtime);
         return base;
     }
 
@@ -1394,31 +1474,160 @@ public class MainActivity extends Activity {
     }
 
     private void updateFileSel() {
-        if (sSel == null || screen != SCREEN_FILES) return;
-        if (senderState != LIST) return;
-        int n = fileSel.size();
-        long bytes = 0;
-        boolean unknown = false;
-        for (FileItem it : fileSel.values()) {
-            if (it.size >= 0) bytes += it.size;
-            else unknown = true;
-        }
-        String head;
-        if (n == 0) head = "选要传的文件夹或文件";
-        else head = "已选 " + n + " 项" + (!unknown && bytes > 0 ? " · 约 " + Proto.fmt(bytes) : "");
-        if (!senderConnected) head += "\n等待新设备连接…";
-        sSel.setText(head);
-        sStart.setEnabled(senderConnected && n > 0 && senderState == LIST);
+        refreshFooter();
     }
 
-    private void startFileTransfer() {
-        if (fileSel.isEmpty()) {
-            Toast.makeText(this, "先选要传的文件夹或文件", Toast.LENGTH_SHORT).show();
+    // ================================================================== 统一选择 / 分类标签
+    private void buildTabs(int active) {
+        currentTab = active;
+        LinearLayout bar = findViewById(R.id.tabBar);
+        if (bar == null) {
+            tabViews = null;
+            tabBadges = null;
             return;
         }
-        if (!senderConnected) {
-            Toast.makeText(this, "还没连上新设备", Toast.LENGTH_SHORT).show();
+        bar.removeAllViews();
+        tabViews = new TextView[TAB_LABELS.length];
+        tabBadges = new TextView[TAB_LABELS.length];
+        float d = getResources().getDisplayMetrics().density;
+        for (int i = 0; i < TAB_LABELS.length; i++) {
+            final int idx = i;
+            FrameLayout fl = new FrameLayout(this);
+            LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            flp.rightMargin = (int) (3 * d);
+            fl.setLayoutParams(flp);
+            fl.setClipChildren(false);
+            TextView tv = new TextView(this);
+            tv.setText(TAB_LABELS[i]);
+            tv.setTextSize(12);
+            tv.setPadding((int) (6 * d), (int) (8 * d), (int) (11 * d), (int) (6 * d));
+            styleChip(tv, i == active, 0xFF34D399);
+            fl.addView(tv);
+            TextView badge = new TextView(this);
+            badge.setTextSize(8);
+            badge.setTextColor(0xFFFFFFFF);
+            badge.setBackgroundResource(R.drawable.bg_badge);
+            badge.setGravity(Gravity.CENTER);
+            badge.setMinWidth((int) (12 * d));
+            badge.setPadding((int) (3 * d), 0, (int) (3 * d), 0);
+            FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            blp.gravity = Gravity.TOP | Gravity.END;
+            blp.topMargin = (int) (1 * d);
+            blp.rightMargin = (int) (1 * d);
+            fl.addView(badge, blp);
+            fl.setOnClickListener(v -> onTabClicked(idx));
+            bar.addView(fl);
+            tabViews[i] = tv;
+            tabBadges[i] = badge;
+        }
+        updateTabBadges();
+    }
+
+    private void onTabClicked(int idx) {
+        if (senderState == RUNNING) {
+            Toast.makeText(this, "传输中不能切换", Toast.LENGTH_SHORT).show();
             return;
+        }
+        if (idx == currentTab) return;
+        if (idx == TAB_APPS) showSender();
+        else if (idx == TAB_FILES) showFiles();
+        else showPicker(idx);
+    }
+
+    private Map<String, AppInfo> pickerSelMap(int tab) {
+        switch (tab) {
+            case TAB_WIFI: return wifiSel;
+            case TAB_CONTACTS: return contactSel;
+            case TAB_AUDIO: return audioSel;
+            case TAB_IMAGES: return imageSel;
+            case TAB_VIDEOS: return videoSel;
+            default: return null;
+        }
+    }
+
+    private int selectedCount(int tab) {
+        if (tab == TAB_APPS) return appSel.size();
+        if (tab == TAB_FILES) return fileSel.size();
+        Map<String, AppInfo> m = pickerSelMap(tab);
+        return m == null ? 0 : m.size();
+    }
+
+    private int totalSelected() {
+        return appSel.size() + fileSel.size() + wifiSel.size() + contactSel.size()
+                + audioSel.size() + imageSel.size() + videoSel.size();
+    }
+
+    private void updateTabBadges() {
+        if (tabBadges == null) return;
+        for (int i = 0; i < tabBadges.length; i++) {
+            TextView b = tabBadges[i];
+            if (b == null) continue;
+            int n = selectedCount(i);
+            if (n > 0) {
+                b.setVisibility(View.VISIBLE);
+                b.setText(n > 99 ? "99+" : String.valueOf(n));
+            } else {
+                b.setVisibility(View.GONE);
+            }
+        }
+    }
+
+    /** 底部汇总与开始按钮：所有分类共用同一个传输队列 */
+    private void refreshFooter() {
+        if (sSel == null || senderState != LIST) return;
+        int total = totalSelected();
+        StringBuilder sb = new StringBuilder();
+        if (total == 0) {
+            sb.append("选要传的内容，可多类一起传");
+        } else {
+            sb.append("已选 ").append(total).append(" 项");
+            List<String> parts = new ArrayList<>();
+            if (!appSel.isEmpty()) parts.add("应用 " + appSel.size());
+            if (!fileSel.isEmpty()) parts.add("文件 " + fileSel.size());
+            if (!wifiSel.isEmpty()) parts.add("WiFi " + wifiSel.size());
+            if (!contactSel.isEmpty()) parts.add("联系人 " + contactSel.size());
+            if (!audioSel.isEmpty()) parts.add("录音 " + audioSel.size());
+            if (!imageSel.isEmpty()) parts.add("图片 " + imageSel.size());
+            if (!videoSel.isEmpty()) parts.add("视频 " + videoSel.size());
+            if (!parts.isEmpty()) {
+                sb.append(" · ");
+                for (int i = 0; i < parts.size(); i++) {
+                    if (i > 0) sb.append("、");
+                    sb.append(parts.get(i));
+                }
+            }
+        }
+        if (!senderConnected) sb.append("\n等待新设备连接…");
+        sSel.setText(sb.toString());
+        if (sStart != null) sStart.setEnabled(senderConnected && total > 0 && senderState == LIST);
+        updateTabBadges();
+    }
+
+    private void addSelFiles(List<AppInfo> list, Map<String, AppInfo> map, Set<String> atomRels, List<String> dirAtoms) {
+        for (AppInfo a : map.values()) {
+            if (a.isFile) {
+                String rel = a.relPath;
+                if (atomRels.contains(rel)) continue;
+                boolean covered = false;
+                for (String d : dirAtoms) {
+                    if (rel.startsWith(d + "/")) {
+                        covered = true;
+                        break;
+                    }
+                }
+                if (covered) continue;
+            }
+            list.add(a);
+        }
+    }
+
+    /** 汇总所有分类已选内容为一个传输序列：应用 → 文件 → WiFi → 联系人 → 录音 → 图片 → 视频 */
+    private List<AppInfo> buildSelectedQueue() {
+        List<AppInfo> list = new ArrayList<>();
+        for (AppInfo a : appSel.values()) {
+            if (a.checked) list.add(a);
         }
         List<FileItem> atoms = new ArrayList<>();
         for (FileItem it : fileSel.values()) {
@@ -1431,9 +1640,13 @@ public class MainActivity extends Activity {
             }
             if (!covered) atoms.add(it);
         }
-        List<AppInfo> list = new ArrayList<>();
+        Set<String> atomRels = new HashSet<>();
+        List<String> dirAtoms = new ArrayList<>();
         for (FileItem it : atoms) {
+            atomRels.add(it.relPath);
+            if (it.isDir) dirAtoms.add(it.relPath);
             AppInfo a = new AppInfo();
+            a.type = "file";
             a.isFile = true;
             a.isDir = it.isDir;
             a.relPath = it.relPath;
@@ -1443,14 +1656,55 @@ public class MainActivity extends Activity {
             a.withData = true;
             list.add(a);
         }
+        addSelFiles(list, wifiSel, atomRels, dirAtoms);
+        addSelFiles(list, contactSel, atomRels, dirAtoms);
+        addSelFiles(list, audioSel, atomRels, dirAtoms);
+        addSelFiles(list, imageSel, atomRels, dirAtoms);
+        addSelFiles(list, videoSel, atomRels, dirAtoms);
+        return list;
+    }
+
+    private void startUnifiedTransfer() {
+        List<AppInfo> list = buildSelectedQueue();
+        if (list.isEmpty()) {
+            Toast.makeText(this, "先选要传的内容", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!senderConnected) {
+            Toast.makeText(this, "还没连上新设备", Toast.LENGTH_SHORT).show();
+            return;
+        }
         senderState = RUNNING;
-        showFileProgress(true);
-        sOverall.setText("准备传输 " + list.size() + " 项…");
-        sActive.setText("");
-        sBar.setProgress(0);
-        sStart.setText("传输中…");
-        sStart.setEnabled(false);
-        senderEngine.send(list);
+        if (screen == SCREEN_SENDER) {
+            if (sListScroll != null) sListScroll.setVisibility(View.GONE);
+            if (sListHeader != null) sListHeader.setVisibility(View.GONE);
+            if (sProgressPanel != null) sProgressPanel.setVisibility(View.VISIBLE);
+        } else if (screen == SCREEN_FILES) {
+            showFileProgress(true);
+        } else if (screen == SCREEN_PICKER) {
+            showPickerProgress(true);
+        }
+        if (sOverall != null) sOverall.setText("准备传输 " + list.size() + " 项…");
+        if (sActive != null) sActive.setText("");
+        if (sBar != null) sBar.setProgress(0);
+        if (sStart != null) {
+            sStart.setText("传输中…");
+            sStart.setEnabled(false);
+        }
+        if (senderEngine != null) senderEngine.send(list);
+    }
+
+    private void returnToCurrentList() {
+        if (screen == SCREEN_SENDER) {
+            backToList();
+        } else if (screen == SCREEN_FILES) {
+            backToFiles();
+        } else if (screen == SCREEN_PICKER) {
+            senderState = LIST;
+            showPickerProgress(false);
+            if (sStart != null) sStart.setText("开始传输");
+            refreshFooter();
+        }
     }
 
     private void backToFiles() {
@@ -1458,6 +1712,614 @@ public class MainActivity extends Activity {
         showFileProgress(false);
         sStart.setText("开始传输");
         updateFileSel();
+    }
+
+    // ================================================================== PICKER（WiFi / 联系人 / 录音 / 图片 / 视频）
+    private void showPicker(final int tab) {
+        screen = SCREEN_PICKER;
+        pickerTab = tab;
+        Hub.senderFileMode = true;
+        Hub.senderTab = tab;
+        senderConnected = false;
+        sLogLines.clear();
+        pickSort = 0;
+        pickLoadSeq++;
+        allPickItems.clear();
+        pickRows.clear();
+        setContentView(R.layout.activity_picker);
+        bindPickerViews();
+        bindNetBar(SCREEN_SENDER);
+        buildTabs(tab);
+        if (pickerTitle != null) pickerTitle.setText(TAB_LABELS[tab]);
+        configurePickerSort(tab);
+
+        final SenderEngine[] ref = new SenderEngine[1];
+        final SenderEngine.Listener l = new SenderEngine.Listener() {
+            @Override
+            public void onControlState(String text, boolean connected) {
+                if (senderEngine != ref[0] || ref[0] == null) return;
+                senderConnected = connected;
+                if (sStatus != null) sStatus.setText(text);
+                if (sTopDot != null) sTopDot.getBackground().mutate().setTint(connected ? 0xFF34D399 : 0xFFFBBF24);
+                refreshFooter();
+            }
+
+            @Override
+            public void onAppState(String pkg, String label, int state, String msg) {
+            }
+
+            @Override
+            public void onProgress(String overallLine, String[] activeLines, int pct) {
+                if (senderEngine != ref[0] || ref[0] == null) return;
+                if (sOverall != null) sOverall.setText(overallLine);
+                if (sBar != null) sBar.setProgress(Math.max(0, Math.min(100, pct)));
+                if (sActive != null) {
+                    if (activeLines == null || activeLines.length == 0) {
+                        sActive.setText("");
+                    } else {
+                        StringBuilder sb = new StringBuilder();
+                        for (String a : activeLines) {
+                            if (sb.length() > 0) sb.append("\n");
+                            sb.append(a);
+                        }
+                        sActive.setText(sb.toString());
+                    }
+                }
+            }
+
+            @Override
+            public void onLog(String line) {
+                if (senderEngine != ref[0] || ref[0] == null) return;
+                appendLog(sLogLines, sLog, sLogScroll, line);
+            }
+
+            @Override
+            public void onAllDone(String summary, int ok, int fail) {
+                if (senderEngine != ref[0] || ref[0] == null) return;
+                senderState = FINISHED;
+                if (sStart != null) {
+                    sStart.setText("返回列表");
+                    sStart.setEnabled(true);
+                }
+            }
+        };
+
+        final boolean fresh = Hub.sender == null;
+        final SenderEngine eng;
+        if (fresh) {
+            eng = new SenderEngine(this, l);
+            Hub.sender = eng;
+        } else {
+            eng = Hub.sender;
+        }
+        ref[0] = eng;
+        senderEngine = eng;
+        eng.setConflictResolver(makeConflictResolver());
+        senderConnected = eng.isConnected();
+
+        if (Hub.net == null) {
+            Hub.net = new NetAgent(this, makeNetListener(SCREEN_SENDER));
+            Hub.net.start(modeAp(SCREEN_SENDER));
+        } else {
+            Hub.net.setListener(makeNetListener(SCREEN_SENDER));
+        }
+
+        if (fresh) {
+            senderState = LIST;
+            eng.start();
+            if (sStatus != null) sStatus.setText("等待新设备连接…");
+            if (sTopDot != null) sTopDot.getBackground().mutate().setTint(0xFFFBBF24);
+            KeepAlive.start(this, "白驹换机 · " + TAB_LABELS[tab], "正在准备网络…");
+        } else {
+            Hub.net.resync();
+            senderState = eng.isTransferring() ? RUNNING : (eng.isFinished() ? FINISHED : LIST);
+            if (sTopDot != null) sTopDot.getBackground().mutate().setTint(senderConnected ? 0xFF34D399 : 0xFFFBBF24);
+            if (senderState == RUNNING) {
+                showPickerProgress(true);
+                sStart.setText("传输中…");
+                sStart.setEnabled(false);
+                sOverall.setText("恢复中…");
+            } else if (senderState == FINISHED) {
+                showPickerProgress(true);
+                sStart.setText("返回列表");
+                sStart.setEnabled(true);
+            } else {
+                if (sStatus != null) sStatus.setText(senderConnected ? "已连接 · 可以开始传输" : "等待新设备连接…");
+                if (sStart != null) {
+                    sStart.setText("开始传输");
+                    sStart.setEnabled(false);
+                }
+            }
+            eng.setListener(l);
+            eng.resync();
+        }
+        loadPickerTab(tab);
+        refreshFooter();
+    }
+
+    private void bindPickerViews() {
+        sStatus = findViewById(R.id.statusText);
+        sTopDot = findViewById(R.id.statusDot);
+        sSel = findViewById(R.id.selText);
+        sOverall = findViewById(R.id.overallText);
+        sActive = findViewById(R.id.activeText);
+        sLog = findViewById(R.id.logText);
+        sBar = findViewById(R.id.overallBar);
+        sLogScroll = findViewById(R.id.logScroll);
+        sProgressPanel = findViewById(R.id.progressPanel);
+        sStart = findViewById(R.id.btnStart);
+        sListScroll = null;
+        sListBox = null;
+        sListHeader = null;
+        sSortAlpha = null;
+        sSortSize = null;
+        sPresetBtn = null;
+        fPath = null;
+        fClear = null;
+        fPathBar = null;
+        fFileHeader = null;
+        fSortAlpha = null;
+        fSortSize = null;
+        fSortType = null;
+        fSortTime = null;
+        pickerTitle = findViewById(R.id.pickerTitle);
+        pickHint = findViewById(R.id.pickHint);
+        pickTools = findViewById(R.id.pickTools);
+        tabScroll = findViewById(R.id.tabScroll);
+        btnPickAll = findViewById(R.id.btnPickAll);
+        btnPickNone = findViewById(R.id.btnPickNone);
+        btnPickSort1 = findViewById(R.id.btnPickSort1);
+        btnPickSort2 = findViewById(R.id.btnPickSort2);
+        pickList = findViewById(R.id.pickList);
+        pickAdapter = new PickAdapter();
+        pickList.setAdapter(pickAdapter);
+        pickList.setOnItemClickListener((parent, view, pos, id) -> {
+            if (pos >= 0 && pos < pickRows.size()) togglePick(pickRows.get(pos));
+        });
+        btnPickAll.setOnClickListener(v -> {
+            Map<String, AppInfo> m = pickerSelMap(pickerTab);
+            if (m == null) return;
+            for (PickItem it : allPickItems) {
+                if (!it.header && it.payload != null) m.put(it.key, it.payload);
+            }
+            if (pickAdapter != null) pickAdapter.notifyDataSetChanged();
+            refreshFooter();
+        });
+        btnPickNone.setOnClickListener(v -> {
+            Map<String, AppInfo> m = pickerSelMap(pickerTab);
+            if (m != null) m.clear();
+            if (pickAdapter != null) pickAdapter.notifyDataSetChanged();
+            refreshFooter();
+        });
+        btnPickSort1.setOnClickListener(v -> {
+            pickSort = 0;
+            updatePickSortButtons();
+            rebuildPickRows();
+        });
+        btnPickSort2.setOnClickListener(v -> {
+            pickSort = 1;
+            updatePickSortButtons();
+            rebuildPickRows();
+        });
+        btnPickAll.setVisibility(View.VISIBLE);
+        btnPickNone.setVisibility(View.VISIBLE);
+        View back = findViewById(R.id.btnBack);
+        if (back != null) back.setOnClickListener(v -> showSender());
+        if (sStart != null) {
+            sStart.setOnClickListener(v -> {
+                if (senderState == LIST) startUnifiedTransfer();
+                else if (senderState == FINISHED) returnToCurrentList();
+            });
+        }
+        updatePickSortButtons();
+    }
+
+    private void configurePickerSort(int tab) {
+        boolean hasSort = tab == TAB_AUDIO || tab == TAB_IMAGES || tab == TAB_VIDEOS;
+        btnPickSort1.setVisibility(hasSort ? View.VISIBLE : View.GONE);
+        btnPickSort2.setVisibility(hasSort ? View.VISIBLE : View.GONE);
+        if (tab == TAB_AUDIO) {
+            btnPickSort1.setText("按名称");
+            btnPickSort2.setText("按时间");
+        } else if (tab == TAB_IMAGES) {
+            btnPickSort1.setText("按时间");
+            btnPickSort2.setText("按文件夹");
+        } else if (tab == TAB_VIDEOS) {
+            btnPickSort1.setText("按时间");
+            btnPickSort2.setText("按大小");
+        }
+        updatePickSortButtons();
+    }
+
+    private void updatePickSortButtons() {
+        if (btnPickSort1 == null || btnPickSort2 == null) return;
+        styleChip(btnPickSort1, pickSort == 0, 0xFF34D399);
+        styleChip(btnPickSort2, pickSort == 1, 0xFF34D399);
+    }
+
+    private void showPickerProgress(boolean progress) {
+        int vis = progress ? View.GONE : View.VISIBLE;
+        if (tabScroll != null) tabScroll.setVisibility(vis);
+        if (pickTools != null) pickTools.setVisibility(vis);
+        if (pickHint != null) pickHint.setVisibility(vis);
+        if (pickList != null) pickList.setVisibility(vis);
+        if (sProgressPanel != null) sProgressPanel.setVisibility(progress ? View.VISIBLE : View.GONE);
+    }
+
+    private void loadPickerTab(int tab) {
+        int seq = ++pickLoadSeq;
+        allPickItems.clear();
+        pickRows.clear();
+        if (pickAdapter != null) pickAdapter.notifyDataSetChanged();
+        if (pickHint != null) pickHint.setText("正在扫描…");
+        if (tab == TAB_WIFI) loadWifiList(tab, seq);
+        else if (tab == TAB_CONTACTS) loadContactList(tab, seq);
+        else loadMediaList(tab, seq);
+    }
+
+    private static String unescapeXml(String s) {
+        if (s == null) return "";
+        return s.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<")
+                .replace("&gt;", ">").replace("&amp;", "&");
+    }
+
+    private static String stripQuotes(String s) {
+        if (s == null) return "";
+        s = s.trim();
+        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) s = s.substring(1, s.length() - 1);
+        return s;
+    }
+
+    private static String xmlString(String block, String name) {
+        Matcher m = Pattern.compile("<string name=\"" + Pattern.quote(name) + "\">(.*?)</string>", Pattern.DOTALL).matcher(block);
+        return m.find() ? m.group(1) : null;
+    }
+
+    private void loadWifiList(final int tab, final int seq) {
+        new Thread(() -> {
+            Root.Res r = Root.exec("cat /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml 2>/dev/null || cat /data/misc/wifi/WifiConfigStore.xml 2>/dev/null", 120);
+            final List<PickItem> items = new ArrayList<>();
+            String err = null;
+            if (r.out == null || r.out.trim().isEmpty()) {
+                err = "未读取到已保存的 WiFi";
+            } else {
+                Map<String, PickItem> map = new LinkedHashMap<>();
+                try {
+                    Matcher nm = Pattern.compile("<Network>(.*?)</Network>", Pattern.DOTALL).matcher(r.out);
+                    Matcher sm = Pattern.compile("<int name=\"SecurityType\" value=\"(\\d+)\"").matcher("");
+                    while (nm.find()) {
+                        String blk = nm.group(1);
+                        String ssidRaw = xmlString(blk, "SSID");
+                        if (ssidRaw == null) continue;
+                        String ssid = stripQuotes(unescapeXml(ssidRaw));
+                        if (ssid.isEmpty()) continue;
+                        String pskRaw = xmlString(blk, "PreSharedKey");
+                        String psk = stripQuotes(unescapeXml(pskRaw == null ? "" : pskRaw));
+                        Set<Integer> types = new HashSet<>();
+                        sm.reset(blk);
+                        while (sm.find()) {
+                            try {
+                                types.add(Integer.parseInt(sm.group(1)));
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        String sec;
+                        if (types.contains(2)) sec = "wpa2";
+                        else if (types.contains(4)) sec = "wpa3";
+                        else if (types.contains(5)) sec = "owe";
+                        else if (types.contains(1)) sec = "wep";
+                        else if (types.contains(0) || types.isEmpty()) sec = "open";
+                        else continue; // EAP 等需要证书/账号的网络不支持
+                        boolean hidden = blk.contains("name=\"HiddenSSID\" value=\"true\"");
+                        JSONObject extra = new JSONObject();
+                        extra.put("ssid", ssid);
+                        extra.put("password", psk);
+                        extra.put("security", sec);
+                        extra.put("hidden", hidden);
+                        AppInfo a = new AppInfo();
+                        a.type = "wifi";
+                        a.pkg = "wifi:" + ssid;
+                        a.label = ssid;
+                        a.extra = extra;
+                        PickItem it = new PickItem();
+                        it.key = ssid;
+                        it.title = ssid;
+                        it.payload = a;
+                        String secTxt = "wpa2".equals(sec) ? "WPA2" : "wpa3".equals(sec) ? "WPA3"
+                                : "wep".equals(sec) ? "WEP" : "owe".equals(sec) ? "OWE" : "开放";
+                        it.baseSub = secTxt + ("open".equals(sec) || "owe".equals(sec) ? "" : " · 密码 " + psk)
+                                + (hidden ? " · 隐藏网络" : "");
+                        map.put(ssid, it);
+                    }
+                } catch (Exception e) {
+                    err = "解析 WiFi 配置失败";
+                }
+                if (err == null) {
+                    items.addAll(map.values());
+                    Collections.sort(items, (a, b) -> {
+                        int cmp = COLL.compare(a.title, b.title);
+                        return cmp != 0 ? cmp : a.title.compareTo(b.title);
+                    });
+                }
+            }
+            final String ferr = err;
+            ui.post(() -> {
+                if (screen != SCREEN_PICKER || pickerTab != tab || seq != pickLoadSeq) return;
+                allPickItems.clear();
+                allPickItems.addAll(items);
+                rebuildPickRows();
+                if (ferr != null && pickHint != null) pickHint.setText(ferr);
+            });
+        }, "load-wifi").start();
+    }
+
+    private void loadContactList(final int tab, final int seq) {
+        new Thread(() -> {
+            final List<PickItem> items = new ArrayList<>();
+            String err = null;
+            Root.exec("pm grant " + getPackageName() + " android.permission.READ_CONTACTS", 20);
+            if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+                err = "缺少联系人读取权限";
+            } else {
+                Map<String, ContactAcc> map = new LinkedHashMap<>();
+                Cursor c = null;
+                try {
+                    c = getContentResolver().query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                            new String[]{ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
+                                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                                    ContactsContract.CommonDataKinds.Phone.NUMBER}, null, null, null);
+                    if (c != null) {
+                        while (c.moveToNext()) {
+                            String id = c.getString(0);
+                            if (id == null) continue;
+                            String nm = c.getString(1);
+                            String num = c.getString(2);
+                            ContactAcc acc = map.get(id);
+                            if (acc == null) {
+                                acc = new ContactAcc();
+                                acc.id = id;
+                                acc.name = nm == null ? "" : nm.trim();
+                                map.put(id, acc);
+                            }
+                            if (num != null) {
+                                num = num.trim();
+                                if (!num.isEmpty() && !acc.phones.contains(num)) acc.phones.add(num);
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    err = "读取联系人失败：" + (e.getMessage() == null ? e.toString() : e.getMessage());
+                } finally {
+                    if (c != null) {
+                        try {
+                            c.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                if (err == null) {
+                    for (ContactAcc acc : map.values()) {
+                        String name = acc.name.isEmpty() ? (acc.phones.isEmpty() ? "" : acc.phones.get(0)) : acc.name;
+                        if (name.isEmpty()) continue;
+                        JSONObject extra = new JSONObject();
+                        JSONArray ph = new JSONArray();
+                        for (String p : acc.phones) ph.put(p);
+                        try {
+                            extra.put("name", name);
+                            extra.put("phones", ph);
+                        } catch (Exception ignored) {
+                        }
+                        AppInfo a = new AppInfo();
+                        a.type = "contact";
+                        a.pkg = "contact:" + acc.id;
+                        a.label = name;
+                        a.extra = extra;
+                        PickItem it = new PickItem();
+                        it.key = "contact:" + acc.id;
+                        it.title = name;
+                        it.payload = a;
+                        if (acc.phones.isEmpty()) {
+                            it.baseSub = "无号码";
+                        } else {
+                            StringBuilder sb = new StringBuilder();
+                            int n = Math.min(2, acc.phones.size());
+                            for (int i = 0; i < n; i++) {
+                                if (i > 0) sb.append(" / ");
+                                sb.append(acc.phones.get(i));
+                            }
+                            if (acc.phones.size() > n) sb.append(" 等 ").append(acc.phones.size()).append(" 个号码");
+                            it.baseSub = sb.toString();
+                        }
+                        items.add(it);
+                    }
+                    Collections.sort(items, (a, b) -> {
+                        int cmp = COLL.compare(a.title, b.title);
+                        return cmp != 0 ? cmp : a.title.compareTo(b.title);
+                    });
+                }
+            }
+            final String ferr = err;
+            ui.post(() -> {
+                if (screen != SCREEN_PICKER || pickerTab != tab || seq != pickLoadSeq) return;
+                allPickItems.clear();
+                allPickItems.addAll(items);
+                rebuildPickRows();
+                if (ferr != null && pickHint != null) pickHint.setText(ferr);
+            });
+        }, "load-contacts").start();
+    }
+
+    private void loadMediaList(final int tab, final int seq) {
+        final String[] exts;
+        if (tab == TAB_AUDIO) {
+            exts = new String[]{"mp3", "m4a", "aac", "wav", "amr", "ogg", "flac", "opus", "wma"};
+        } else if (tab == TAB_IMAGES) {
+            exts = new String[]{"jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif"};
+        } else {
+            exts = new String[]{"mp4", "mkv", "avi", "mov", "3gp", "webm", "flv", "ts", "m4v", "wmv", "mts"};
+        }
+        new Thread(() -> {
+            StringBuilder cmd = new StringBuilder("find /data/media/0 \\( -path /data/media/0/Android -o -name '.*' \\) -prune -o -type f \\( ");
+            for (int i = 0; i < exts.length; i++) {
+                if (i > 0) cmd.append(" -o ");
+                cmd.append("-iname '*.").append(exts[i]).append("'");
+            }
+            cmd.append(" \\) -printf '%s|%T@|%p\\n' 2>/dev/null");
+            Root.Res r = Root.exec(cmd.toString(), 180);
+            final List<PickItem> items = new ArrayList<>();
+            final String prefix = "/data/media/0/";
+            for (String line : r.out.split("\n")) {
+                line = line.trim();
+                if (line.isEmpty()) continue;
+                String[] p = line.split("\\|", 3);
+                if (p.length < 3) continue;
+                String path = p[2].trim();
+                if (!path.startsWith(prefix)) continue;
+                String rel = path.substring(prefix.length());
+                if (rel.isEmpty() || rel.startsWith("Android/") || rel.contains("/.")) continue;
+                long size = parseLongSafe(p[0]);
+                long mt = 0;
+                try {
+                    mt = (long) Double.parseDouble(p[1]);
+                } catch (Exception ignored) {
+                }
+                int slash = rel.lastIndexOf('/');
+                String folder = slash > 0 ? rel.substring(0, slash) : "";
+                String name = slash >= 0 ? rel.substring(slash + 1) : rel;
+                AppInfo a = new AppInfo();
+                a.type = "file";
+                a.isFile = true;
+                a.isDir = false;
+                a.relPath = rel;
+                a.pkg = "file:" + rel;
+                a.label = name;
+                a.sizeKb = size > 0 ? (size + 1023) / 1024 : 0;
+                a.withData = true;
+                PickItem it = new PickItem();
+                it.key = rel;
+                it.title = name;
+                it.folder = folder;
+                it.size = size;
+                it.mtime = mt;
+                it.payload = a;
+                items.add(it);
+            }
+            ui.post(() -> {
+                if (screen != SCREEN_PICKER || pickerTab != tab || seq != pickLoadSeq) return;
+                allPickItems.clear();
+                allPickItems.addAll(items);
+                rebuildPickRows();
+            });
+        }, "load-media").start();
+    }
+
+    private String mediaSub(PickItem it) {
+        String s = "";
+        if (it.folder != null && !it.folder.isEmpty()) s += it.folder + " · ";
+        s += Proto.fmt(it.size);
+        if (it.mtime > 0) s += " · " + fmtTime(it.mtime);
+        return s;
+    }
+
+    private void rebuildPickRows() {
+        pickRows.clear();
+        if (pickerTab == TAB_WIFI || pickerTab == TAB_CONTACTS) {
+            pickRows.addAll(allPickItems);
+        } else if (pickerTab == TAB_AUDIO) {
+            List<PickItem> tmp = new ArrayList<>(allPickItems);
+            final int mode = pickSort;
+            Collections.sort(tmp, (a, b) -> {
+                if (mode == 1 && a.mtime != b.mtime) return a.mtime > b.mtime ? -1 : 1;
+                if (mode == 0) {
+                    int c = COLL.compare(a.title, b.title);
+                    if (c != 0) return c;
+                }
+                return a.title.compareTo(b.title);
+            });
+            for (PickItem it : tmp) {
+                it.baseSub = "";
+                it.sub = mediaSub(it);
+                pickRows.add(it);
+            }
+        } else if (pickerTab == TAB_IMAGES) {
+            List<PickItem> tmp = new ArrayList<>(allPickItems);
+            if (pickSort == 1) {
+                Set<String> fs = new HashSet<>();
+                List<String> folders = new ArrayList<>();
+                for (PickItem it : tmp) {
+                    String f = it.folder == null ? "" : it.folder;
+                    if (fs.add(f)) folders.add(f);
+                }
+                Collections.sort(folders, (a, b) -> {
+                    int c = COLL.compare(a, b);
+                    return c != 0 ? c : a.compareTo(b);
+                });
+                for (String f : folders) {
+                    List<PickItem> group = new ArrayList<>();
+                    for (PickItem it : tmp) {
+                        if ((it.folder == null ? "" : it.folder).equals(f)) group.add(it);
+                    }
+                    Collections.sort(group, (a, b) -> {
+                        if (a.mtime != b.mtime) return a.mtime > b.mtime ? -1 : 1;
+                        int c = COLL.compare(a.title, b.title);
+                        return c != 0 ? c : a.title.compareTo(b.title);
+                    });
+                    PickItem h = new PickItem();
+                    h.header = true;
+                    h.title = (f.isEmpty() ? "根目录" : f) + " · " + group.size() + " 张";
+                    pickRows.add(h);
+                    for (PickItem it : group) {
+                        it.baseSub = "";
+                        it.sub = Proto.fmt(it.size) + (it.mtime > 0 ? " · " + fmtTime(it.mtime) : "");
+                        pickRows.add(it);
+                    }
+                }
+            } else {
+                Collections.sort(tmp, (a, b) -> {
+                    if (a.mtime != b.mtime) return a.mtime > b.mtime ? -1 : 1;
+                    int c = COLL.compare(a.title, b.title);
+                    return c != 0 ? c : a.title.compareTo(b.title);
+                });
+                for (PickItem it : tmp) {
+                    it.baseSub = "";
+                    it.sub = mediaSub(it);
+                    pickRows.add(it);
+                }
+            }
+        } else if (pickerTab == TAB_VIDEOS) {
+            List<PickItem> tmp = new ArrayList<>(allPickItems);
+            final int mode = pickSort;
+            Collections.sort(tmp, (a, b) -> {
+                if (mode == 1 && a.size != b.size) return a.size > b.size ? -1 : 1;
+                if (mode == 0 && a.mtime != b.mtime) return a.mtime > b.mtime ? -1 : 1;
+                int c = COLL.compare(a.title, b.title);
+                return c != 0 ? c : a.title.compareTo(b.title);
+            });
+            for (PickItem it : tmp) {
+                it.baseSub = "";
+                it.sub = mediaSub(it);
+                pickRows.add(it);
+            }
+        }
+        if (pickHint != null && screen == SCREEN_PICKER) {
+            int n = allPickItems.size();
+            if (pickerTab == TAB_WIFI) pickHint.setText("共 " + n + " 个已保存的 WiFi");
+            else if (pickerTab == TAB_CONTACTS) pickHint.setText("共 " + n + " 位联系人 · 按拼音首字母排序");
+            else if (pickerTab == TAB_AUDIO) pickHint.setText("共 " + n + " 个音频 · " + (pickSort == 0 ? "按名称排序" : "按时间排序"));
+            else if (pickerTab == TAB_IMAGES) pickHint.setText("共 " + n + " 张图片 · " + (pickSort == 0 ? "按时间排序" : "按文件夹分组"));
+            else if (pickerTab == TAB_VIDEOS) pickHint.setText("共 " + n + " 个视频 · " + (pickSort == 0 ? "按时间排序" : "按大小排序"));
+        }
+        if (pickAdapter != null) pickAdapter.notifyDataSetChanged();
+    }
+
+    private void togglePick(PickItem it) {
+        if (it == null || it.header || it.payload == null) return;
+        Map<String, AppInfo> m = pickerSelMap(pickerTab);
+        if (m == null) return;
+        if (m.containsKey(it.key)) m.remove(it.key);
+        else m.put(it.key, it.payload);
+        if (pickAdapter != null) pickAdapter.notifyDataSetChanged();
+        refreshFooter();
     }
 
     // ================================================================== RECEIVER
@@ -1556,6 +2418,7 @@ public class MainActivity extends Activity {
         }
 
         if (fresh) {
+            new Thread(() -> Root.exec("pm grant " + getPackageName() + " android.permission.WRITE_CONTACTS", 20), "grant-contacts").start();
             eng.start();
             rResult.setVisibility(View.GONE);
             KeepAlive.start(this, "白驹换机 · 接收端", "正在准备网络…");

@@ -7,4 +7,5 @@ public class Hub {
     public static NetAgent net;
     /** 当前发送端会话是否是「文件传输」界面 */
     public static boolean senderFileMode = false;
+    public static int senderTab = 0;
 }

@@ -79,7 +79,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:text="选应用或文件，传到新设备"
+                android:text="应用、文件、WiFi、联系人等一起传"
                 android:textColor="@color/sub"
                 android:textSize="13sp" />
         </LinearLayout>
@@ -107,7 +107,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:text="接收并恢复应用和文件"
+                android:text="接收并恢复全部选中的内容"
                 android:textColor="@color/sub"
                 android:textSize="13sp" />
         </LinearLayout>
@@ -117,7 +117,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
             android:lineSpacingExtra="4dp"
-            android:text="应用和文件都走局域网直传，不经过电脑\n热点名 Kuaichuan · 密码 12345678"
+            android:text="所有内容都走局域网直传，不经过电脑\n热点名 Kuaichuan · 密码 12345678"
             android:textColor="@color/sub"
             android:textSize="12sp" />
     </LinearLayout>

@@ -2,6 +2,8 @@ package com.minanol.migrate;
 
 import android.graphics.drawable.Drawable;
 
+import org.json.JSONObject;
+
 public class AppInfo {
     public String pkg;
     public String label;
@@ -24,4 +26,9 @@ public class AppInfo {
     public boolean isDir = false;
     /** 相对 /data/media/0 的路径，例如 "DCIM/Camera" */
     public String relPath = "";
+
+    // ---- 统一传输队列：app / file / wifi / contact
+    public String type = "app";
+    /** wifi / contact 的负载（JSON） */
+    public JSONObject extra;
 }

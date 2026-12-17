@@ -311,6 +311,15 @@ public class NetAgent {
                     Root.exec("cmd wifi set-wifi-enabled enabled", 30);
                     sleep(1200);
                 }
+                // 部分机型停止热点后系统会延迟关掉 WiFi，再确认一次并恢复
+                if (prevWifi && !isWifiEnabled()) {
+                    Root.exec("cmd wifi set-wifi-enabled enabled", 30);
+                    sleep(1200);
+                }
+                if (prevWifi && !isWifiEnabled()) {
+                    Root.exec("cmd wifi set-wifi-enabled enabled", 30);
+                    sleep(800);
+                }
             }
             if (oursClient) {
                 if (prefs.getBoolean(P_CLIENT_ADDED, false)) {

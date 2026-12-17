@@ -11,6 +11,7 @@ import android.database.Cursor;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Build;
+import android.provider.CallLog;
 import android.provider.ContactsContract;
 import android.os.Bundle;
 import android.os.Handler;
@@ -55,8 +56,8 @@ import java.util.concurrent.TimeUnit;
 public class MainActivity extends Activity {
 
     private static final int SCREEN_HOME = 0, SCREEN_SENDER = 1, SCREEN_RECEIVER = 2, SCREEN_FILES = 3, SCREEN_PICKER = 4;
-    private static final int TAB_APPS = 0, TAB_FILES = 1, TAB_WIFI = 2, TAB_CONTACTS = 3, TAB_AUDIO = 4, TAB_IMAGES = 5, TAB_VIDEOS = 6;
-    private static final String[] TAB_LABELS = {"传应用", "传文件", "传WiFi", "联系人", "传录音", "传图片", "传视频"};
+    private static final int TAB_APPS = 0, TAB_FILES = 1, TAB_WIFI = 2, TAB_CONTACTS = 3, TAB_AUDIO = 4, TAB_IMAGES = 5, TAB_VIDEOS = 6, TAB_SMS = 7, TAB_CALLS = 8;
+    private static final String[] TAB_LABELS = {"传应用", "文件", "WiFi", "联系人", "录音", "图片", "视频", "短信", "通话记录"};
     private static final int LIST = 0, RUNNING = 1, FINISHED = 2;
 
     private static final int SORT_ALPHA = 0, SORT_SIZE = 1, SORT_TYPE = 2, SORT_TIME = 3;
@@ -94,7 +95,7 @@ public class MainActivity extends Activity {
     private static class Row {
         AppInfo info;
         TextView name, sub, tag;
-        CheckBox check, checkData;
+        CheckBox check, checkData, checkFiles;
         ImageView icon;
     }
 
@@ -115,6 +116,9 @@ public class MainActivity extends Activity {
     private final Map<String, AppInfo> audioSel = new LinkedHashMap<>();
     private final Map<String, AppInfo> imageSel = new LinkedHashMap<>();
     private final Map<String, AppInfo> videoSel = new LinkedHashMap<>();
+    private final Map<String, AppInfo> smsSel = new LinkedHashMap<>();
+    private final Map<String, AppInfo> callSel = new LinkedHashMap<>();
+    private int smsMsgTotal = 0, callTotal = 0;
     private int currentTab = TAB_APPS;
     private TextView[] tabViews, tabBadges;
 
@@ -139,6 +143,20 @@ public class MainActivity extends Activity {
     private static class ContactAcc {
         String id = "", name = "";
         final List<String> phones = new ArrayList<>();
+    }
+
+    private static class SmsAcc {
+        String address = "", latestBody = "";
+        long latest = 0;
+        int count = 0;
+        final JSONArray msgs = new JSONArray();
+    }
+
+    private static class CallAcc {
+        String number = "", name = "";
+        long latest = 0;
+        int count = 0;
+        final JSONArray calls = new JSONArray();
     }
 
     private class PickAdapter extends BaseAdapter {
@@ -265,6 +283,8 @@ public class MainActivity extends Activity {
         audioSel.clear();
         imageSel.clear();
         videoSel.clear();
+        smsSel.clear();
+        callSel.clear();
         KeepAlive.stop(this);
         showHome();
     }
@@ -473,7 +493,9 @@ public class MainActivity extends Activity {
             rootOk = ok;
             if (ok) {
                 Root.exec("pm grant " + getPackageName() + " android.permission.READ_CONTACTS; "
-                        + "pm grant " + getPackageName() + " android.permission.WRITE_CONTACTS", 30);
+                        + "pm grant " + getPackageName() + " android.permission.WRITE_CONTACTS; "
+                        + "pm grant " + getPackageName() + " android.permission.READ_SMS; "
+                        + "pm grant " + getPackageName() + " android.permission.READ_CALL_LOG", 30);
             }
             ui.post(() -> {
                 if (screen != SCREEN_HOME) return;
@@ -642,6 +664,7 @@ public class MainActivity extends Activity {
                     if (a.preset) {
                         a.checked = false;
                         a.withData = false;
+                        a.withFiles = false;
                     }
                 }
             }
@@ -661,6 +684,7 @@ public class MainActivity extends Activity {
             for (AppInfo a : apps) {
                 a.checked = false;
                 a.withData = false;
+                a.withFiles = false;
             }
             refreshChecks();
         });
@@ -668,7 +692,10 @@ public class MainActivity extends Activity {
             for (AppInfo a : apps) {
                 if (presetFilter && a.preset) continue;
                 a.checked = !a.migrated && !a.preset && !offByDefault(a.pkg);
-                if (!a.checked) a.withData = false;
+                if (!a.checked) {
+                    a.withData = false;
+                    a.withFiles = false;
+                }
             }
             refreshChecks();
         });
@@ -728,6 +755,7 @@ public class MainActivity extends Activity {
             r.checkData.setEnabled(on);
             r.checkData.setAlpha(on ? 1f : 0.35f);
             r.checkData.setChecked(on && r.info.withData);
+            refreshRowFiles(r, on);
         }
         syncAppSel();
         updateSel();
@@ -799,10 +827,12 @@ public class MainActivity extends Activity {
                 a.migrated = eng.isDone(pkg);
                 a.checked = !a.migrated && !a.preset && !offByDefault(pkg);
                 a.withData = false; // 默认只勾应用，数据需手动勾选
+                a.withFiles = false;
                 AppInfo oldSel = appSel.get(pkg);
                 if (oldSel != null) {
                     a.checked = true;
                     a.withData = oldSel.withData;
+                    a.withFiles = oldSel.withFiles;
                 }
                 list.add(a);
             }
@@ -836,6 +866,14 @@ public class MainActivity extends Activity {
                             .append(" /data/media/0/Android/data/").append(p).append(" /data/media/0/Android/media/").append(p)
                             .append(" /data/media/0/Android/obb/").append(p)
                             .append(" 2>/dev/null | awk '{s+=$1} END{print s+0}'); echo \"S ").append(p).append(" $s\"; ");
+                    // 应用「文件」候选目录：存在则统计占用与文件数（F|包名|目录|KB|文件数）
+                    for (String rel : candidateUserDirs(a)) {
+                        String d = "/data/media/0/" + rel;
+                        cmd.append("if [ -d '").append(d).append("' ]; then k=$(du -sk '").append(d)
+                                .append("' 2>/dev/null | cut -f1); n=$(find '").append(d)
+                                .append("' -type f 2>/dev/null | wc -l); echo \"F|").append(p).append("|")
+                                .append(rel).append("|${k:-0}|$n\"; fi; ");
+                    }
                 }
                 Root.Res dr = Root.exec(cmd.toString(), 900);
                 for (String line : dr.out.split("\n")) {
@@ -858,16 +896,40 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
+                for (String line : dr.out.split("\n")) {
+                    // F|包名|目录|KB|文件数：应用「文件」候选目录的统计
+                    String[] f = line.trim().split("\\|");
+                    if (f.length != 5 || !"F".equals(f[0])) continue;
+                    for (AppInfo a : chunk) {
+                        if (!a.pkg.equals(f[1])) continue;
+                        try {
+                            long kb = Long.parseLong(f[3]);
+                            int n = Integer.parseInt(f[4]);
+                            if (n > 0) {
+                                a.userDirs.add(f[2]);
+                                a.fileCount += n;
+                                a.filesKb = (a.filesKb < 0 ? 0 : a.filesKb) + kb;
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
                 for (AppInfo a : chunk) {
                     if (a.apkBytes < 0) a.apkBytes = -2; // 找不到安装包路径：大小未知
                     if (a.sizeKb < 0) a.sizeKb = 0;
+                    if (a.filesKb < 0) a.filesKb = 0;
+                    a.hasFiles = !a.userDirs.isEmpty();
+                    if (!a.hasFiles) a.withFiles = false;
                 }
                 final List<AppInfo> doneChunk = chunk;
                 ui.post(() -> {
                     if (screen != SCREEN_SENDER || senderEngine != eng) return;
                     for (AppInfo a : doneChunk) {
                         Row row = rows.get(a.pkg);
-                        if (row != null) updateRowSub(row);
+                        if (row != null) {
+                            refreshRow(row);
+                            updateRowSub(row);
+                        }
                     }
                     updateSel();
                 });
@@ -964,6 +1026,7 @@ public class MainActivity extends Activity {
             r.tag = v.findViewById(R.id.tag);
             r.check = v.findViewById(R.id.checkApp);
             r.checkData = v.findViewById(R.id.checkData);
+            r.checkFiles = v.findViewById(R.id.checkFiles);
             r.icon.setImageDrawable(a.icon);
             r.name.setText(a.label);
             r.tag.setVisibility(a.done ? View.VISIBLE : View.GONE);
@@ -972,7 +1035,10 @@ public class MainActivity extends Activity {
             final AppInfo fa = a;
             v.setOnClickListener(view -> {
                 fa.checked = !fa.checked;
-                if (!fa.checked) fa.withData = false;
+                if (!fa.checked) {
+                    fa.withData = false;
+                    fa.withFiles = false;
+                }
                 refreshRow(r);
                 syncAppSel();
                 updateSel();
@@ -980,6 +1046,13 @@ public class MainActivity extends Activity {
             r.checkData.setOnClickListener(view -> {
                 if (!fa.checked) return;
                 fa.withData = !fa.withData;
+                refreshRow(r);
+                syncAppSel();
+                updateSel();
+            });
+            r.checkFiles.setOnClickListener(view -> {
+                if (!fa.checked) return;
+                fa.withFiles = !fa.withFiles;
                 refreshRow(r);
                 syncAppSel();
                 updateSel();
@@ -995,6 +1068,61 @@ public class MainActivity extends Activity {
         r.checkData.setEnabled(on);
         r.checkData.setAlpha(on ? 1f : 0.35f);
         r.checkData.setChecked(on && r.info.withData);
+        refreshRowFiles(r, on);
+    }
+
+    /** 「文件」勾选框：只有找到该应用主动保存的文件目录时才显示 */
+    private void refreshRowFiles(Row r, boolean on) {
+        if (r.checkFiles == null) return;
+        r.checkFiles.setVisibility(r.info.hasFiles ? View.VISIBLE : View.GONE);
+        r.checkFiles.setEnabled(on);
+        r.checkFiles.setAlpha(on ? 1f : 0.35f);
+        r.checkFiles.setChecked(on && r.info.withFiles);
+    }
+
+    /** 应用「文件」选项的候选目录（相对 /data/media/0）：常见办公 / 聊天应用的保存目录 */
+    private static final String[][] KNOWN_USER_DIRS = {
+            {"com.tencent.mm", "Download/WeiXin", "Pictures/WeiXin", "Documents/WeiXin", "Movies/WeiXin"},
+            {"com.tencent.wework", "Download/WeiXinWork", "Download/WXWork", "Download/LocalWeixinWork",
+                    "DCIM/LocalWeixinWork", "Pictures/WeiXinWork", "Pictures/LocalWeixinWork", "Documents/WeiXinWork"},
+            {"com.tencent.mobileqq", "Download/QQ", "Pictures/QQ", "Documents/Tencent Files", "Tencent/QQ_Images",
+                    "Movies/QQVideoDownload"},
+            {"com.alibaba.android.rimet", "Download/DingTalk", "DingTalk", "Pictures/DingTalk", "Documents/DingTalk"},
+            {"cn.wps.moffice_eng", "Download/WPSOffice", "Download/WPS", "Documents/WPS", "Documents/WPS Cloud Files",
+                    "kingsoftoffice"},
+            {"cn.wps.moffice_eng.xiaomi.lite", "Download/WPSOffice", "Download/WPS", "Documents/WPS", "Documents/WPS Cloud Files",
+                    "kingsoftoffice"},
+            {"cn.wps.moffice_i18n", "Download/WPSOffice", "Download/WPS", "Documents/WPS", "Documents/WPS Cloud Files",
+                    "kingsoftoffice"},
+            {"com.ss.android.lark", "Download/Feishu", "Download/Lark", "Pictures/Feishu", "Pictures/Lark",
+                    "Documents/Feishu", "Documents/Lark"},
+            {"cn.powerchina.pact", "Download/电建通", "Documents/电建通", "Pictures/电建通"},
+    };
+
+    private static List<String> candidateUserDirs(AppInfo a) {
+        List<String> out = new ArrayList<>();
+        for (String[] e : KNOWN_USER_DIRS) {
+            if (e[0].equals(a.pkg)) {
+                for (int i = 1; i < e.length; i++) out.add(e[i]);
+            }
+        }
+        // 以应用名命名的目录（如 Download/QQ）：名称含特殊字符时不匹配
+        String lb = a.label == null ? "" : a.label.trim();
+        if (plainDirName(lb)) {
+            out.add("Download/" + lb);
+            out.add("Documents/" + lb);
+            out.add("Pictures/" + lb);
+        }
+        return out;
+    }
+
+    private static boolean plainDirName(String s) {
+        if (s.isEmpty() || s.length() > 40) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c <= 32 || "'\\\"`$;&|<>()*?[]{}:~!".indexOf(c) >= 0) return false;
+        }
+        return true;
     }
 
     private void updateRowSub(Row r) {
@@ -1006,7 +1134,10 @@ public class MainActivity extends Activity {
         String apkTxt = a.apkBytes >= 0 ? Proto.fmt(a.apkBytes) : "未知";
         String dataTxt = a.sizeKb > 0 ? Proto.fmt(a.sizeKb * 1024) : "无";
         String extra = a.preset ? " · 预置" : (offByDefault(a.pkg) ? " · 默认不选" : "");
-        r.sub.setText("应用 " + apkTxt + " · 数据 " + dataTxt + extra);
+        // 有「文件」时单独占一行，避免单行被截断
+        String fileTxt = a.hasFiles ? "\n文件 " + (a.filesKb > 0 ? Proto.fmt(a.filesKb * 1024) : "0 B")
+                + "（" + a.fileCount + " 个）" : "";
+        r.sub.setText("应用 " + apkTxt + " · 数据 " + dataTxt + fileTxt + extra);
     }
 
     private void startTransfer() {
@@ -1046,6 +1177,7 @@ public class MainActivity extends Activity {
             a.migrated = senderEngine != null && senderEngine.isDone(a.pkg);
             a.checked = !a.migrated && !a.preset && !offByDefault(a.pkg);
             a.withData = false;
+            a.withFiles = false;
         }
         sortApps(apps);
         syncAppSel();
@@ -1495,13 +1627,13 @@ public class MainActivity extends Activity {
             FrameLayout fl = new FrameLayout(this);
             LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            flp.rightMargin = (int) (3 * d);
+            flp.rightMargin = (int) (2 * d);
             fl.setLayoutParams(flp);
             fl.setClipChildren(false);
             TextView tv = new TextView(this);
             tv.setText(TAB_LABELS[i]);
             tv.setTextSize(12);
-            tv.setPadding((int) (6 * d), (int) (8 * d), (int) (11 * d), (int) (6 * d));
+            tv.setPadding((int) (4 * d), (int) (8 * d), (int) (9 * d), (int) (6 * d));
             styleChip(tv, i == active, 0xFF34D399);
             fl.addView(tv);
             TextView badge = new TextView(this);
@@ -1543,6 +1675,8 @@ public class MainActivity extends Activity {
             case TAB_AUDIO: return audioSel;
             case TAB_IMAGES: return imageSel;
             case TAB_VIDEOS: return videoSel;
+            case TAB_SMS: return smsSel;
+            case TAB_CALLS: return callSel;
             default: return null;
         }
     }
@@ -1556,7 +1690,8 @@ public class MainActivity extends Activity {
 
     private int totalSelected() {
         return appSel.size() + fileSel.size() + wifiSel.size() + contactSel.size()
-                + audioSel.size() + imageSel.size() + videoSel.size();
+                + audioSel.size() + imageSel.size() + videoSel.size()
+                + smsSel.size() + callSel.size();
     }
 
     private void updateTabBadges() {
@@ -1591,6 +1726,8 @@ public class MainActivity extends Activity {
             if (!audioSel.isEmpty()) parts.add("录音 " + audioSel.size());
             if (!imageSel.isEmpty()) parts.add("图片 " + imageSel.size());
             if (!videoSel.isEmpty()) parts.add("视频 " + videoSel.size());
+            if (!smsSel.isEmpty()) parts.add("短信 " + smsSel.size());
+            if (!callSel.isEmpty()) parts.add("通话记录 " + callSel.size());
             if (!parts.isEmpty()) {
                 sb.append(" · ");
                 for (int i = 0; i < parts.size(); i++) {
@@ -1656,11 +1793,36 @@ public class MainActivity extends Activity {
             a.withData = true;
             list.add(a);
         }
+        // 应用「文件」：勾选的应用其主动保存目录作为一个文件夹原子加入队列
+        for (AppInfo a : appSel.values()) {
+            if (!a.checked || !a.withFiles || a.userDirs == null) continue;
+            for (String rel : a.userDirs) {
+                boolean covered = false;
+                for (String d : dirAtoms) {
+                    if (rel.equals(d) || rel.startsWith(d + "/")) {
+                        covered = true;
+                        break;
+                    }
+                }
+                if (covered || atomRels.contains(rel)) continue;
+                dirAtoms.add(rel);
+                AppInfo f = new AppInfo();
+                f.type = "file";
+                f.isFile = true;
+                f.isDir = true;
+                f.relPath = rel;
+                f.pkg = "file:" + rel;
+                f.label = a.label + " · " + rel;
+                list.add(f);
+            }
+        }
         addSelFiles(list, wifiSel, atomRels, dirAtoms);
         addSelFiles(list, contactSel, atomRels, dirAtoms);
         addSelFiles(list, audioSel, atomRels, dirAtoms);
         addSelFiles(list, imageSel, atomRels, dirAtoms);
         addSelFiles(list, videoSel, atomRels, dirAtoms);
+        addSelFiles(list, smsSel, atomRels, dirAtoms);
+        addSelFiles(list, callSel, atomRels, dirAtoms);
         return list;
     }
 
@@ -1948,12 +2110,16 @@ public class MainActivity extends Activity {
 
     private void loadPickerTab(int tab) {
         int seq = ++pickLoadSeq;
+        smsMsgTotal = 0;
+        callTotal = 0;
         allPickItems.clear();
         pickRows.clear();
         if (pickAdapter != null) pickAdapter.notifyDataSetChanged();
         if (pickHint != null) pickHint.setText("正在扫描…");
         if (tab == TAB_WIFI) loadWifiList(tab, seq);
         else if (tab == TAB_CONTACTS) loadContactList(tab, seq);
+        else if (tab == TAB_SMS) loadSmsList(tab, seq);
+        else if (tab == TAB_CALLS) loadCallList(tab, seq);
         else loadMediaList(tab, seq);
     }
 
@@ -2149,6 +2315,284 @@ public class MainActivity extends Activity {
         }, "load-contacts").start();
     }
 
+    private static String normPhoneKey(String num) {
+        if (num == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < num.length(); i++) {
+            char ch = num.charAt(i);
+            if (ch >= '0' && ch <= '9') sb.append(ch);
+        }
+        String d = sb.toString();
+        if (d.length() > 11) d = d.substring(d.length() - 11);
+        return d;
+    }
+
+    private Map<String, String> loadPhoneNameMap() {
+        Map<String, String> m = new HashMap<>();
+        Cursor c = null;
+        try {
+            Root.exec("pm grant " + getPackageName() + " android.permission.READ_CONTACTS", 20);
+            if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return m;
+            c = getContentResolver().query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    new String[]{ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                            ContactsContract.CommonDataKinds.Phone.NUMBER}, null, null, null);
+            if (c != null) {
+                while (c.moveToNext()) {
+                    String nm = c.getString(0);
+                    String num = c.getString(1);
+                    if (nm == null || nm.trim().isEmpty() || num == null) continue;
+                    String k = normPhoneKey(num);
+                    if (!k.isEmpty() && !m.containsKey(k)) m.put(k, nm.trim());
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) {
+                try {
+                    c.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return m;
+    }
+
+    private static String snippet(String s, int max) {
+        if (s == null) return "";
+        s = s.replace('\n', ' ').replace('\r', ' ').trim();
+        return s.length() <= max ? s : s.substring(0, max) + "…";
+    }
+
+    private void loadSmsList(final int tab, final int seq) {
+        new Thread(() -> {
+            final List<PickItem> items = new ArrayList<>();
+            String err = null;
+            int totalMsgs = 0;
+            Root.exec("pm grant " + getPackageName() + " android.permission.READ_SMS", 20);
+            if (checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
+                err = "缺少短信读取权限";
+            } else {
+                Map<String, String> names = loadPhoneNameMap();
+                Map<String, SmsAcc> groups = new LinkedHashMap<>();
+                Cursor c = null;
+                try {
+                    c = getContentResolver().query(Uri.parse("content://sms"),
+                            new String[]{"_id", "address", "body", "date", "date_sent", "type", "read", "seen",
+                                    "status", "service_center", "subject", "locked", "protocol", "error_code"},
+                            null, null, "date ASC");
+                    if (c != null) {
+                        while (c.moveToNext()) {
+                            String addr = c.isNull(1) ? "" : c.getString(1);
+                            addr = addr == null ? "" : addr.trim();
+                            String key = normPhoneKey(addr);
+                            if (key.isEmpty()) key = addr.isEmpty() ? "unknown" : addr;
+                            long date = c.isNull(3) ? 0 : c.getLong(3);
+                            String body = c.isNull(2) ? "" : c.getString(2);
+                            SmsAcc acc = groups.get(key);
+                            if (acc == null) {
+                                acc = new SmsAcc();
+                                acc.address = addr;
+                                groups.put(key, acc);
+                            }
+                            JSONObject m = new JSONObject();
+                            try {
+                                m.put("address", addr);
+                                m.put("body", body);
+                                m.put("date", date);
+                                m.put("date_sent", c.isNull(4) ? date : c.getLong(4));
+                                m.put("type", c.isNull(5) ? 1 : c.getInt(5));
+                                m.put("read", c.isNull(6) ? 1 : c.getInt(6));
+                                m.put("seen", c.isNull(7) ? 1 : c.getInt(7));
+                                m.put("status", c.isNull(8) ? -1 : c.getInt(8));
+                                m.put("service_center", c.isNull(9) ? "" : c.getString(9));
+                                m.put("subject", c.isNull(10) ? "" : c.getString(10));
+                                m.put("locked", c.isNull(11) ? 0 : c.getInt(11));
+                                m.put("protocol", c.isNull(12) ? 0 : c.getInt(12));
+                                m.put("error_code", c.isNull(13) ? -1 : c.getInt(13));
+                            } catch (Exception ignored) {
+                            }
+                            acc.msgs.put(m);
+                            acc.count++;
+                            if (date >= acc.latest) {
+                                acc.latest = date;
+                                acc.latestBody = body;
+                                if (!addr.isEmpty()) acc.address = addr;
+                            }
+                            totalMsgs++;
+                        }
+                    }
+                } catch (Exception e) {
+                    err = "读取短信失败：" + (e.getMessage() == null ? e.toString() : e.getMessage());
+                } finally {
+                    if (c != null) {
+                        try {
+                            c.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                if (err == null) {
+                    for (Map.Entry<String, SmsAcc> en : groups.entrySet()) {
+                        SmsAcc acc = en.getValue();
+                        String addr = acc.address;
+                        String disp = addr.isEmpty() ? "未知号码" : addr;
+                        String nm = names.get(normPhoneKey(addr));
+                        String title = (nm != null && !nm.isEmpty()) ? nm + "（" + disp + "）" : disp;
+                        JSONObject extra = new JSONObject();
+                        try {
+                            extra.put("address", addr);
+                            extra.put("messages", acc.msgs);
+                        } catch (Exception ignored) {
+                        }
+                        AppInfo a = new AppInfo();
+                        a.type = "sms";
+                        a.pkg = "sms:" + en.getKey();
+                        a.label = title;
+                        a.extra = extra;
+                        PickItem it = new PickItem();
+                        it.key = en.getKey();
+                        it.title = title;
+                        it.payload = a;
+                        it.mtime = acc.latest;
+                        it.baseSub = acc.count + " 条 · " + (acc.latest > 0 ? fmtTime(acc.latest / 1000) + " · " : "")
+                                + snippet(acc.latestBody, 26);
+                        items.add(it);
+                    }
+                    Collections.sort(items, (a, b) -> {
+                        if (a.mtime != b.mtime) return a.mtime > b.mtime ? -1 : 1;
+                        return a.title.compareTo(b.title);
+                    });
+                }
+            }
+            final String ferr = err;
+            final int ftotal = totalMsgs;
+            ui.post(() -> {
+                if (screen != SCREEN_PICKER || pickerTab != tab || seq != pickLoadSeq) return;
+                smsMsgTotal = ftotal;
+                allPickItems.clear();
+                allPickItems.addAll(items);
+                rebuildPickRows();
+                if (ferr != null && pickHint != null) pickHint.setText(ferr);
+            });
+        }, "load-sms").start();
+    }
+
+    private void loadCallList(final int tab, final int seq) {
+        new Thread(() -> {
+            final List<PickItem> items = new ArrayList<>();
+            String err = null;
+            int totalCalls = 0;
+            Root.exec("pm grant " + getPackageName() + " android.permission.READ_CALL_LOG", 20);
+            if (checkSelfPermission(Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
+                err = "缺少通话记录读取权限";
+            } else {
+                Map<String, String> names = loadPhoneNameMap();
+                Map<String, CallAcc> groups = new LinkedHashMap<>();
+                Cursor c = null;
+                try {
+                    c = getContentResolver().query(CallLog.Calls.CONTENT_URI,
+                            new String[]{CallLog.Calls.NUMBER, CallLog.Calls.TYPE, CallLog.Calls.DATE,
+                                    CallLog.Calls.DURATION, CallLog.Calls.NEW, CallLog.Calls.CACHED_NAME},
+                            null, null, CallLog.Calls.DATE + " ASC");
+                    if (c != null) {
+                        while (c.moveToNext()) {
+                            String num = c.isNull(0) ? "" : c.getString(0);
+                            num = num == null ? "" : num.trim();
+                            String key = normPhoneKey(num);
+                            if (key.isEmpty()) key = num.isEmpty() ? "unknown" : num;
+                            int type = c.isNull(1) ? 1 : c.getInt(1);
+                            long date = c.isNull(2) ? 0 : c.getLong(2);
+                            long dur = c.isNull(3) ? 0 : c.getLong(3);
+                            int isNew = c.isNull(4) ? 1 : c.getInt(4);
+                            String nm = c.isNull(5) ? "" : c.getString(5);
+                            nm = nm == null ? "" : nm.trim();
+                            CallAcc acc = groups.get(key);
+                            if (acc == null) {
+                                acc = new CallAcc();
+                                acc.number = num;
+                                acc.name = nm;
+                                groups.put(key, acc);
+                            }
+                            JSONObject o = new JSONObject();
+                            try {
+                                o.put("number", num);
+                                o.put("type", type);
+                                o.put("date", date);
+                                o.put("duration", dur);
+                                o.put("new", isNew);
+                                o.put("name", nm);
+                            } catch (Exception ignored) {
+                            }
+                            acc.calls.put(o);
+                            acc.count++;
+                            if (date >= acc.latest) {
+                                acc.latest = date;
+                                if (!num.isEmpty()) acc.number = num;
+                                if (!nm.isEmpty()) acc.name = nm;
+                            }
+                            totalCalls++;
+                        }
+                    }
+                } catch (Exception e) {
+                    err = "读取通话记录失败：" + (e.getMessage() == null ? e.toString() : e.getMessage());
+                } finally {
+                    if (c != null) {
+                        try {
+                            c.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                if (err == null) {
+                    for (Map.Entry<String, CallAcc> en : groups.entrySet()) {
+                        CallAcc acc = en.getValue();
+                        String num = acc.number;
+                        String disp = num.isEmpty() ? "未知号码" : num;
+                        String nm = acc.name;
+                        if (nm.isEmpty()) {
+                            String r = names.get(normPhoneKey(num));
+                            if (r != null) nm = r;
+                        }
+                        String title = nm.isEmpty() ? disp : nm + "（" + disp + "）";
+                        JSONObject extra = new JSONObject();
+                        try {
+                            extra.put("number", num);
+                            extra.put("name", nm);
+                            extra.put("calls", acc.calls);
+                        } catch (Exception ignored) {
+                        }
+                        AppInfo a = new AppInfo();
+                        a.type = "call";
+                        a.pkg = "call:" + en.getKey();
+                        a.label = title;
+                        a.extra = extra;
+                        PickItem it = new PickItem();
+                        it.key = en.getKey();
+                        it.title = title;
+                        it.payload = a;
+                        it.mtime = acc.latest;
+                        it.baseSub = acc.count + " 次通话 · 最近 " + (acc.latest > 0 ? fmtTime(acc.latest / 1000) : "未知时间");
+                        items.add(it);
+                    }
+                    Collections.sort(items, (a, b) -> {
+                        if (a.mtime != b.mtime) return a.mtime > b.mtime ? -1 : 1;
+                        return a.title.compareTo(b.title);
+                    });
+                }
+            }
+            final String ferr = err;
+            final int ftotal = totalCalls;
+            ui.post(() -> {
+                if (screen != SCREEN_PICKER || pickerTab != tab || seq != pickLoadSeq) return;
+                callTotal = ftotal;
+                allPickItems.clear();
+                allPickItems.addAll(items);
+                rebuildPickRows();
+                if (ferr != null && pickHint != null) pickHint.setText(ferr);
+            });
+        }, "load-calls").start();
+    }
+
     private void loadMediaList(final int tab, final int seq) {
         final String[] exts;
         if (tab == TAB_AUDIO) {
@@ -2223,7 +2667,7 @@ public class MainActivity extends Activity {
 
     private void rebuildPickRows() {
         pickRows.clear();
-        if (pickerTab == TAB_WIFI || pickerTab == TAB_CONTACTS) {
+        if (pickerTab == TAB_WIFI || pickerTab == TAB_CONTACTS || pickerTab == TAB_SMS || pickerTab == TAB_CALLS) {
             pickRows.addAll(allPickItems);
         } else if (pickerTab == TAB_AUDIO) {
             List<PickItem> tmp = new ArrayList<>(allPickItems);
@@ -2308,6 +2752,8 @@ public class MainActivity extends Activity {
             else if (pickerTab == TAB_AUDIO) pickHint.setText("共 " + n + " 个音频 · " + (pickSort == 0 ? "按名称排序" : "按时间排序"));
             else if (pickerTab == TAB_IMAGES) pickHint.setText("共 " + n + " 张图片 · " + (pickSort == 0 ? "按时间排序" : "按文件夹分组"));
             else if (pickerTab == TAB_VIDEOS) pickHint.setText("共 " + n + " 个视频 · " + (pickSort == 0 ? "按时间排序" : "按大小排序"));
+            else if (pickerTab == TAB_SMS) pickHint.setText("共 " + n + " 个会话 · " + smsMsgTotal + " 条短信 · 按最近时间排序");
+            else if (pickerTab == TAB_CALLS) pickHint.setText("共 " + n + " 个号码 · " + callTotal + " 条通话记录 · 按最近时间排序");
         }
         if (pickAdapter != null) pickAdapter.notifyDataSetChanged();
     }

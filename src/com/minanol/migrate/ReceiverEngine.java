@@ -28,10 +28,14 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -653,40 +657,68 @@ public class ReceiverEngine {
                 || s.startsWith("v4-") || s.startsWith("radio") || s.startsWith("dummy");
     }
 
+    private static void addSubnet(List<String> out, String ip) {
+        int dot = ip.lastIndexOf('.');
+        if (dot <= 0) return;
+        String base = ip.substring(0, dot);
+        for (int i = 1; i <= 254; i++) {
+            String cand = base + "." + i;
+            if (!cand.equals(ip) && !out.contains(cand)) out.add(cand);
+        }
+    }
+
     private List<String> candidates() {
         List<String> out = new ArrayList<>();
         primaryIp = "";
-        boolean sawAnyV4 = false;
-        try {
-            Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
-            for (NetworkInterface ni : Collections.list(nis)) {
-                if (!ni.isUp() || ni.isLoopback()) continue;
-                String n = ni.getName() == null ? "" : ni.getName();
-                if (skipIface(n)) continue;
-                for (InetAddress a : Collections.list(ni.getInetAddresses())) {
-                    if (!(a instanceof Inet4Address) || a.isLoopbackAddress()) continue;
-                    String ip = a.getHostAddress();
-                    String[] q = ip.split("\\.");
-                    if (q.length != 4) continue;
-                    int p1, p2;
-                    try {
-                        p1 = Integer.parseInt(q[0]);
-                        p2 = Integer.parseInt(q[1]);
-                    } catch (Exception e) {
-                        continue;
-                    }
-                    if (!isPrivateV4(p1, p2)) continue;
-                    sawAnyV4 = true;
-                    if (primaryIp.isEmpty()) primaryIp = ip;
-                    int dot = ip.lastIndexOf('.');
-                    String base = ip.substring(0, dot);
-                    for (int i = 1; i <= 254; i++) {
-                        String cand = base + "." + i;
-                        if (!cand.equals(ip) && !out.contains(cand)) out.add(cand);
+        List<String> ips = new ArrayList<>();
+        // 热点端：只扫描本机热点所在网段。连着家庭 WiFi 时热点常开在 ap0 / wlan2 等副接口上，
+        // Java 的 NetworkInterface 往往看不到它；同时也不扫描家庭 WiFi 网段，避免误连到手机旧 IP。
+        if (Hub.net != null && Hub.net.isApMode()) {
+            String apIp = Hub.net.apIpv4();
+            if (apIp == null || !apIp.contains(".")) return out;
+            ips.add(apIp);
+        } else {
+            try {
+                Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
+                for (NetworkInterface ni : Collections.list(nis)) {
+                    if (!ni.isUp() || ni.isLoopback()) continue;
+                    String n = ni.getName() == null ? "" : ni.getName();
+                    if (skipIface(n)) continue;
+                    for (InetAddress a : Collections.list(ni.getInetAddresses())) {
+                        if (!(a instanceof Inet4Address) || a.isLoopbackAddress()) continue;
+                        String ip = a.getHostAddress();
+                        if (!ips.contains(ip)) ips.add(ip);
                     }
                 }
+            } catch (Exception ignored) {
             }
-        } catch (Exception ignored) {
+            // root 兜底补充（部分机型某些接口不出现在 Java 列表里）
+            Root.Res rr = Root.exec("ip -4 -o addr 2>/dev/null", 20);
+            Matcher m = Pattern.compile("^\\d+:\\s+(\\S+)\\s+inet\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)/").matcher("");
+            for (String line : (rr.out == null ? "" : rr.out).split("\n")) {
+                m.reset(line.trim());
+                if (!m.find()) continue;
+                String iface = m.group(1);
+                if (skipIface(iface)) continue;
+                String ip = m.group(2);
+                if (!ips.contains(ip)) ips.add(ip);
+            }
+        }
+        boolean sawAnyV4 = false;
+        for (String ip : ips) {
+            String[] q = ip.split("\\.");
+            if (q.length != 4) continue;
+            int p1, p2;
+            try {
+                p1 = Integer.parseInt(q[0]);
+                p2 = Integer.parseInt(q[1]);
+            } catch (Exception e) {
+                continue;
+            }
+            if (!isPrivateV4(p1, p2)) continue;
+            sawAnyV4 = true;
+            if (primaryIp.isEmpty()) primaryIp = ip;
+            addSubnet(out, ip);
         }
         if (!sawAnyV4) primaryIp = "";
         return out;
@@ -731,12 +763,29 @@ public class ReceiverEngine {
         return true;
     }
 
-    /** WiFi / 联系人：JSON 小数据项，直接交给系统服务处理并回执 */
-    private void handleSimpleLane(Socket s, JSONObject h, InputStream in, OutputStream out, boolean wifi) {
-        String label = h.optString("label", wifi ? "WiFi" : "联系人");
-        String key = (wifi ? "wifi:" : "contact:") + label + ":" + System.nanoTime();
+    private static class Imp {
+        final String msg;
+        final int count;
+
+        Imp(String msg, int count) {
+            this.msg = msg;
+            this.count = count;
+        }
+    }
+
+    /** WiFi / 联系人 / 短信 / 通话记录：JSON 小数据项，直接交给系统服务处理并回执 */
+    private void handleSimpleLane(Socket s, JSONObject h, InputStream in, OutputStream out, String type) {
+        String defLabel;
+        if ("wifi".equals(type)) defLabel = "WiFi";
+        else if ("contact".equals(type)) defLabel = "联系人";
+        else if ("sms".equals(type)) defLabel = "短信";
+        else if ("call".equals(type)) defLabel = "通话记录";
+        else defLabel = "数据";
+        String label = h.optString("label", defLabel);
+        String key = type + ":" + label + ":" + System.nanoTime();
         boolean ok = false;
         String msg = "未知错误";
+        int count = 0;
         boolean started = false;
         try {
             AppStat st = new AppStat();
@@ -749,16 +798,27 @@ public class ReceiverEngine {
             pushSnapshot();
             JSONObject payload = h.optJSONObject("payload");
             if (payload == null) throw new IOException("数据为空");
-            if (wifi) {
+            if ("wifi".equals(type)) {
                 msg = importWifi(payload);
-            } else {
+            } else if ("contact".equals(type)) {
                 msg = importContact(payload);
+            } else if ("sms".equals(type)) {
+                Imp r = importSms(payload);
+                msg = r.msg;
+                count = r.count;
+            } else if ("call".equals(type)) {
+                Imp r = importCalls(payload);
+                msg = r.msg;
+                count = r.count;
+            } else {
+                throw new IOException("不支持的类型");
             }
             ok = true;
             JSONObject res = new JSONObject();
             res.put("ok", true);
             res.put("bytes", 0);
             res.put("msg", msg);
+            res.put("count", count);
             Proto.sendLine(out, res);
         } catch (Exception e) {
             msg = e.getMessage() == null ? e.toString() : e.getMessage();
@@ -849,6 +909,187 @@ public class ReceiverEngine {
             throw new IOException("写入失败：" + Proto.tail(String.valueOf(e.getMessage()), 100));
         }
         return phoneCount > 0 ? "已保存 · " + phoneCount + " 个号码" : "已保存";
+    }
+
+    // ------------------------------------------------------------------ 短信 / 通话记录导入
+    private static volatile int sqliteState = 0; // 0 未知, 1 有 sqlite3, 2 没有
+
+    private boolean hasSqlite3() {
+        if (sqliteState == 0) {
+            Root.Res r = Root.exec("command -v sqlite3 2>/dev/null || ls /system/bin/sqlite3 /system/xbin/sqlite3 /vendor/bin/sqlite3 2>/dev/null | head -1", 15);
+            sqliteState = (r.out != null && !r.out.trim().isEmpty()) ? 1 : 2;
+        }
+        return sqliteState == 1;
+    }
+
+    private String findDbPath(String name) {
+        String cmd = "for p in /data/user_de/0/com.android.providers.telephony/databases/" + name
+                + " /data/user/0/com.android.providers.telephony/databases/" + name
+                + " /data/user/0/com.android.mms/databases/" + name
+                + " /data/user_de/0/com.android.mms/databases/" + name
+                + " /data/user/0/com.android.providers.contacts/databases/" + name
+                + " /data/user_de/0/com.android.providers.contacts/databases/" + name
+                + "; do [ -f \"$p\" ] && echo \"$p\" && exit 0; done; "
+                + "find /data/user_de/0 /data/user/0 -maxdepth 4 -name " + name + " 2>/dev/null | head -1";
+        Root.Res r = Root.exec(cmd, 20);
+        for (String line : (r.out == null ? "" : r.out).split("\n")) {
+            line = line.trim();
+            if (line.startsWith("/") && line.endsWith(name)) return line;
+        }
+        return "";
+    }
+
+    private static String sqlStr(String s) {
+        if (s == null) s = "";
+        s = s.replace("\0", "");
+        return "'" + s.replace("'", "''") + "'";
+    }
+
+    private static String sqlRev(String s) {
+        return s == null ? "" : new StringBuilder(s).reverse().toString();
+    }
+
+    private static String sqliteErr(Root.Res r) {
+        String e = ((r.out == null ? "" : r.out) + " " + (r.err == null ? "" : r.err)).trim();
+        return Proto.tail(e, 140);
+    }
+
+    /** 导入一个会话的短信：优先 sqlite3 单事务批量写入，没有 sqlite3 时退回逐条 content insert */
+    private Imp importSms(JSONObject p) throws Exception {
+        JSONArray msgs = p.optJSONArray("messages");
+        if (msgs == null || msgs.length() == 0) throw new IOException("短信内容为空");
+        String defAddr = p.optString("address", "").trim();
+        int n = 0;
+        if (hasSqlite3()) {
+            String db = findDbPath("mmssms.db");
+            if (!db.isEmpty()) {
+                StringBuilder sql = new StringBuilder();
+                sql.append("PRAGMA busy_timeout=8000;\nBEGIN IMMEDIATE;\n");
+                String curAddr = "";
+                for (int i = 0; i < msgs.length(); i++) {
+                    JSONObject m = msgs.optJSONObject(i);
+                    if (m == null) continue;
+                    String addr = m.optString("address", defAddr).trim();
+                    if (addr.isEmpty()) addr = defAddr;
+                    if (addr.isEmpty()) addr = "未知号码";
+                    long date = m.optLong("date", System.currentTimeMillis());
+                    long dateSent = m.optLong("date_sent", date);
+                    int type = m.optInt("type", 1);
+                    String body = m.optString("body", "");
+                    int read = m.optInt("read", 1) != 0 ? 1 : 0;
+                    int seen = m.optInt("seen", 1) != 0 ? 1 : 0;
+                    int status = m.optInt("status", -1);
+                    String sc = m.optString("service_center", "");
+                    String subj = m.optString("subject", "");
+                    int locked = m.optInt("locked", 0);
+                    int protocol = m.optInt("protocol", 0);
+                    int errCode = m.optInt("error_code", -1);
+                    String a = sqlStr(addr);
+                    if (!addr.equals(curAddr)) {
+                        String cid = "(SELECT _id FROM canonical_addresses WHERE address=" + a + " ORDER BY _id LIMIT 1)";
+                        sql.append("INSERT INTO canonical_addresses(address,inverted_address,date) SELECT ")
+                                .append(a).append(',').append(sqlStr(sqlRev(addr))).append(',').append(date)
+                                .append(" WHERE NOT EXISTS(SELECT 1 FROM canonical_addresses WHERE address=").append(a).append(");\n");
+                        sql.append("INSERT INTO threads(recipient_ids,date) SELECT CAST(").append(cid)
+                                .append(" AS TEXT),").append(date)
+                                .append(" WHERE NOT EXISTS(SELECT 1 FROM threads WHERE TRIM(recipient_ids)=CAST(")
+                                .append(cid).append(" AS TEXT));\n");
+                        curAddr = addr;
+                    }
+                    String cid = "(SELECT _id FROM canonical_addresses WHERE address=" + a + " ORDER BY _id LIMIT 1)";
+                    String tid = "(SELECT _id FROM threads WHERE TRIM(recipient_ids)=CAST(" + cid + " AS TEXT) ORDER BY _id LIMIT 1)";
+                    sql.append("INSERT INTO sms(thread_id,address,date,date_sent,type,body,read,seen,status,service_center,subject,locked,protocol,error_code) VALUES(")
+                            .append(tid).append(',')
+                            .append(a).append(',')
+                            .append(date).append(',').append(dateSent).append(',').append(type).append(',')
+                            .append(sqlStr(body)).append(',')
+                            .append(read).append(',').append(seen).append(',')
+                            .append(status).append(',').append(sqlStr(sc)).append(',').append(sqlStr(subj)).append(',')
+                            .append(locked).append(',').append(protocol).append(',').append(errCode).append(");\n");
+                    n++;
+                }
+                sql.append("COMMIT;\n");
+                if (n > 0) {
+                    Root.Res r = Root.execStdin("sqlite3 " + shq(db), sql.toString(), 60);
+                    if (r.rc != 0) throw new IOException("写入短信失败：" + sqliteErr(r));
+                }
+                return new Imp("已导入 " + n + " 条短信", n);
+            }
+        }
+        for (int i = 0; i < msgs.length(); i++) {
+            JSONObject m = msgs.optJSONObject(i);
+            if (m == null) continue;
+            String addr = m.optString("address", defAddr).trim();
+            if (addr.isEmpty()) addr = defAddr;
+            if (addr.isEmpty()) addr = "未知号码";
+            long date = m.optLong("date", System.currentTimeMillis());
+            String cmd = "content insert --uri content://sms"
+                    + " --bind " + shq("address:s:" + addr)
+                    + " --bind " + shq("body:s:" + m.optString("body", ""))
+                    + " --bind " + shq("date:l:" + date)
+                    + " --bind " + shq("date_sent:l:" + m.optLong("date_sent", date))
+                    + " --bind " + shq("type:i:" + m.optInt("type", 1))
+                    + " --bind " + shq("read:i:" + (m.optInt("read", 1) != 0 ? 1 : 0))
+                    + " --bind " + shq("seen:i:" + (m.optInt("seen", 1) != 0 ? 1 : 0));
+            Root.Res r = Root.exec(cmd, 25);
+            if (r.rc == 0) n++;
+        }
+        if (n == 0) throw new IOException("写入短信失败");
+        return new Imp("已导入 " + n + " 条短信", n);
+    }
+
+    /** 导入一个号码的通话记录 */
+    private Imp importCalls(JSONObject p) throws Exception {
+        JSONArray calls = p.optJSONArray("calls");
+        if (calls == null || calls.length() == 0) throw new IOException("通话记录为空");
+        String defNum = p.optString("number", "").trim();
+        String defName = p.optString("name", "").trim();
+        int n = 0;
+        if (hasSqlite3()) {
+            String db = findDbPath("calllog.db");
+            if (!db.isEmpty()) {
+                StringBuilder sql = new StringBuilder();
+                sql.append("PRAGMA busy_timeout=8000;\nBEGIN IMMEDIATE;\n");
+                for (int i = 0; i < calls.length(); i++) {
+                    JSONObject c = calls.optJSONObject(i);
+                    if (c == null) continue;
+                    String num = c.optString("number", defNum).trim();
+                    String name = c.optString("name", defName).trim();
+                    long date = c.optLong("date", System.currentTimeMillis());
+                    long dur = Math.max(0, c.optLong("duration", 0));
+                    int type = c.optInt("type", 1);
+                    int isNew = c.optInt("new", 1) != 0 ? 1 : 0;
+                    sql.append("INSERT INTO calls(number,date,duration,type,new,name) VALUES(")
+                            .append(sqlStr(num)).append(',').append(date).append(',').append(dur).append(',')
+                            .append(type).append(',').append(isNew).append(',').append(sqlStr(name)).append(");\n");
+                    n++;
+                }
+                sql.append("COMMIT;\n");
+                if (n > 0) {
+                    Root.Res r = Root.execStdin("sqlite3 " + shq(db), sql.toString(), 60);
+                    if (r.rc != 0) throw new IOException("写入通话记录失败：" + sqliteErr(r));
+                }
+                return new Imp("已导入 " + n + " 条通话记录", n);
+            }
+        }
+        for (int i = 0; i < calls.length(); i++) {
+            JSONObject c = calls.optJSONObject(i);
+            if (c == null) continue;
+            String num = c.optString("number", defNum).trim();
+            String name = c.optString("name", defName).trim();
+            long date = c.optLong("date", System.currentTimeMillis());
+            String cmd = "content insert --uri content://call_log/calls"
+                    + " --bind " + shq("number:s:" + num)
+                    + " --bind " + shq("type:i:" + c.optInt("type", 1))
+                    + " --bind " + shq("date:l:" + date)
+                    + " --bind " + shq("duration:i:" + Math.max(0, c.optLong("duration", 0)))
+                    + " --bind " + shq("new:i:" + (c.optInt("new", 1) != 0 ? 1 : 0));
+            if (!name.isEmpty()) cmd += " --bind " + shq("name:s:" + name);
+            Root.Res r = Root.exec(cmd, 25);
+            if (r.rc == 0) n++;
+        }
+        if (n == 0) throw new IOException("写入通话记录失败");
+        return new Imp("已导入 " + n + " 条通话记录", n);
     }
 
     /** 文件 / 文件夹原子：按原相对路径落盘到 /data/media/0，文件夹包含整棵目录树 */
@@ -1024,8 +1265,8 @@ public class ReceiverEngine {
                 handleFileLane(s, h, in, out);
                 return;
             }
-            if ("wifi".equals(htype) || "contact".equals(htype)) {
-                handleSimpleLane(s, h, in, out, "wifi".equals(htype));
+            if ("wifi".equals(htype) || "contact".equals(htype) || "sms".equals(htype) || "call".equals(htype)) {
+                handleSimpleLane(s, h, in, out, htype);
                 return;
             }
             pkg = h.optString("pkg", "");

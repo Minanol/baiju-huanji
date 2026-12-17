@@ -70,6 +70,9 @@ public class NetAgent {
     private volatile String clientRate = "";
     private volatile String apBaseState = null;
     private volatile String peerRate = "";
+    /** 热点端实际承载热点的接口名与 IPv4（连着 WiFi 时热点可能在 ap0 / wlan2 等副接口上） */
+    private volatile String apIface = "";
+    private volatile String apIp = "";
     private final List<String> logBuf = new ArrayList<>();
 
     public NetAgent(Context c, Listener l) {
@@ -98,6 +101,57 @@ public class NetAgent {
     /** 本机作为 WiFi 端连上热点时，当前握手速率（Mbps 字符串，未连接为空） */
     public String clientRate() {
         return clientRate;
+    }
+
+    /** 当前是否处于「本机开热点」模式 */
+    public boolean isApMode() {
+        return running && asAp;
+    }
+
+    /** 本机热点接口名（热点未开启时为空） */
+    public String apInterfaceName() {
+        return running && asAp && apIface != null ? apIface : "";
+    }
+
+    /** 本机热点接口的 IPv4；热点还没起来时返回空字符串 */
+    public String apIpv4() {
+        if (!running || !asAp) return "";
+        String f = apIface;
+        if (f != null && !f.isEmpty()) {
+            String[] ip = ipv4OfIface(f);
+            if (ip != null) {
+                apIp = ip[1];
+                return apIp;
+            }
+        }
+        String n = queryApIfaceName();
+        if (!n.isEmpty()) {
+            apIface = n;
+            String[] ip = ipv4OfIface(n);
+            if (ip != null) {
+                apIp = ip[1];
+                return apIp;
+            }
+        }
+        return apIp == null ? "" : apIp;
+    }
+
+    private static String queryApIfaceName() {
+        Root.Res r = Root.exec("dumpsys wifi 2>/dev/null | grep -m1 'mApInterfaceName:'", 20);
+        Matcher m = Pattern.compile("mApInterfaceName:\\s*(\\S+)").matcher(r.out);
+        if (m.find()) {
+            String n = m.group(1);
+            if (!"null".equalsIgnoreCase(n) && !n.isEmpty()) return n;
+        }
+        return "";
+    }
+
+    private static String[] ipv4OfIface(String iface) {
+        if (iface == null || iface.isEmpty()) return null;
+        Root.Res r = Root.exec("ip -4 -o addr show " + iface + " 2>/dev/null", 20);
+        Matcher m = Pattern.compile("inet\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)/").matcher(r.out);
+        if (m.find()) return new String[]{iface, m.group(1)};
+        return null;
     }
 
     /** 热点端：由对端通过控制通道上报的握手速率，用于界面与日志显示 */
@@ -149,6 +203,8 @@ public class NetAgent {
         clientRate = "";
         peerRate = "";
         apBaseState = null;
+        apIface = "";
+        apIp = "";
         final int g = ++gen;
         WORKER.execute(() -> {
             if (g != gen || !running) return;
@@ -165,6 +221,8 @@ public class NetAgent {
         clientRate = "";
         peerRate = "";
         apBaseState = null;
+        apIface = "";
+        apIp = "";
         final int g = ++gen;
         ready = false;
         log(openHotspot ? "切换为：本机开热点" : "切换为：本机连接热点");
@@ -476,8 +534,18 @@ public class NetAgent {
                     }
                 }
                 prefs.edit().putBoolean(P_OURS_AP, true).apply();
-                String[] ipInfo = localPrivateIpv4();
+                // 热点接口可能不在 Java 枚举的网卡里（尤其连着 WiFi、热点开在副接口时）
+                String apIf = "";
+                if (info != null) {
+                    int eq = info.indexOf('=');
+                    if (eq > 0) apIf = info.substring(0, eq).trim();
+                }
+                if (apIf.isEmpty()) apIf = queryApIfaceName();
+                apIface = apIf;
+                String[] ipInfo = apIf.isEmpty() ? null : ipv4OfIface(apIf);
+                if (ipInfo == null) ipInfo = localPrivateIpv4();
                 String ip = ipInfo != null ? ipInfo[1] : "";
+                apIp = ip;
                 String detail = describeAp(infoOr(info));
                 boolean wifiKept = wifiWasOn && isWifiEnabled() && curStaSsid() != null;
                 log("热点已开启：" + SSID + " · " + detail + (wifiKept ? " · WiFi 保持在线" : ""));

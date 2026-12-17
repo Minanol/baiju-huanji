@@ -63,6 +63,7 @@ public class SenderEngine {
         boolean verified;
         String msg = "";
         long bytes = 0;
+        int count = 0;
     }
 
     private static class Active {
@@ -525,9 +526,10 @@ public class SenderEngine {
             int ok = doneCount.get();
             int fail = failCount.get();
             final long bytesDone = doneBytes.get();
+            final String bytesTxt = bytesDone > 0 ? " · " + Proto.fmt(bytesDone) : "";
             final String summary = (fail == 0 && ok > 0 && !abortFlag)
-                    ? "✓ 发送完成 · " + ok + (batchFile ? " 项" : " 个应用") + " · " + Proto.fmt(bytesDone)
-                    : "传输结束 · 成功 " + ok + " · 失败 " + fail + " · " + Proto.fmt(bytesDone) + (abortFlag ? " · 连接中断" : "");
+                    ? "✓ 发送完成 · " + ok + (batchFile ? " 项" : " 个应用") + bytesTxt
+                    : "传输结束 · 成功 " + ok + " · 失败 " + fail + bytesTxt + (abortFlag ? " · 连接中断" : "");
             final String[] lines = new String[]{""};
             final int pct = !abortFlag && totalBytes.get() > 0 ? 100 : 0;
             finished = true;
@@ -726,6 +728,8 @@ public class SenderEngine {
     private Result sendOne(int lane, AppInfo app) throws Exception {
         if ("wifi".equals(app.type)) return sendSimple(lane, app, "wifi");
         if ("contact".equals(app.type)) return sendSimple(lane, app, "contact");
+        if ("sms".equals(app.type)) return sendSimple(lane, app, "sms");
+        if ("call".equals(app.type)) return sendSimple(lane, app, "call");
         if (app.isFile) return sendOneFile(lane, app);
         final String pkg = app.pkg;
         final boolean withData = app.withData;
@@ -976,8 +980,47 @@ public class SenderEngine {
         return true;
     }
 
-    /** WiFi / 联系人等小数据项：通过数据通道发一条 JSON，接收端处理后回执 */
+    /** WiFi / 联系人 / 短信 / 通话记录等小数据项：通过数据通道发 JSON，接收端处理后回执 */
     private Result sendSimple(int lane, AppInfo app, String type) throws Exception {
+        JSONObject payload = app.extra == null ? new JSONObject() : app.extra;
+        String arrKey = "sms".equals(type) ? "messages" : ("call".equals(type) ? "calls" : null);
+        JSONArray arr = arrKey == null ? null : payload.optJSONArray(arrKey);
+        final int CHUNK = 80;
+        if (arr == null || arr.length() <= CHUNK) {
+            return sendSimpleOnce(lane, type, app.label, payload);
+        }
+        // 单个会话消息很多时分批发送，避免单行 JSON 过长
+        int totalCount = 0;
+        String lastMsg = "";
+        for (int off = 0; off < arr.length(); off += CHUNK) {
+            JSONObject chunk = new JSONObject();
+            java.util.Iterator<String> it = payload.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                if (!k.equals(arrKey)) chunk.put(k, payload.opt(k));
+            }
+            JSONArray sub = new JSONArray();
+            int end = Math.min(arr.length(), off + CHUNK);
+            for (int i = off; i < end; i++) sub.put(arr.opt(i));
+            chunk.put(arrKey, sub);
+            Result r = sendSimpleOnce(lane, type, app.label, chunk);
+            if (!r.ok) return r;
+            totalCount += r.count;
+            lastMsg = r.msg;
+        }
+        Result r = new Result();
+        r.ok = true;
+        r.verified = true;
+        if (totalCount > 0) {
+            r.msg = "sms".equals(type) ? "已导入 " + totalCount + " 条短信" : "已导入 " + totalCount + " 条通话记录";
+            r.count = totalCount;
+        } else {
+            r.msg = lastMsg;
+        }
+        return r;
+    }
+
+    private Result sendSimpleOnce(int lane, String type, String label, JSONObject payload) throws Exception {
         int port = peerPorts[lane % peerPorts.length];
         Socket s = new Socket();
         activeSockets.add(s);
@@ -990,8 +1033,8 @@ public class SenderEngine {
             JSONObject h = new JSONObject();
             h.put("cmd", "hello");
             h.put("type", type);
-            h.put("label", app.label);
-            h.put("payload", app.extra == null ? new JSONObject() : app.extra);
+            h.put("label", label);
+            h.put("payload", payload);
             Proto.sendLine(out, h);
             String line = Proto.readLine(in);
             if (line == null) return fail("接收端无响应");
@@ -1003,6 +1046,7 @@ public class SenderEngine {
             r.ok = true;
             r.verified = true;
             r.bytes = rep.optLong("bytes", 0);
+            r.count = rep.optInt("count", 0);
             r.msg = rep.optString("msg", "已完成");
             return r;
         } finally {

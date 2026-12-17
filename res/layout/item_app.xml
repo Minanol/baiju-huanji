@@ -58,7 +58,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
             android:ellipsize="end"
-            android:maxLines="1"
+            android:maxLines="2"
             android:textColor="@color/sub"
             android:textSize="11sp" />
     </LinearLayout>
@@ -84,6 +84,23 @@
             android:text="应用"
             android:textColor="@color/text"
             android:textSize="12sp" />
+
+        <CheckBox
+            android:id="@+id/checkFiles"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:clickable="true"
+            android:focusable="false"
+            android:minHeight="0dp"
+            android:minWidth="0dp"
+            android:paddingLeft="4dp"
+            android:paddingRight="2dp"
+            android:paddingTop="0dp"
+            android:paddingBottom="0dp"
+            android:text="文件"
+            android:textColor="@color/sub"
+            android:textSize="12sp"
+            android:visibility="gone" />
 
         <CheckBox
             android:id="@+id/checkData"

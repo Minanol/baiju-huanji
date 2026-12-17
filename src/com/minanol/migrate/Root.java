@@ -3,6 +3,7 @@ package com.minanol.migrate;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -50,6 +51,51 @@ public class Root {
     public static Res exec(String cmd, int timeoutSec) {
         detect();
         return execRaw(suCmd(cmd), timeoutSec);
+    }
+
+    /** 把 input 写入命令标准输入并读取输出（用于 sqlite3 批量导入 SQL） */
+    public static Res execStdin(String cmd, String input, int timeoutSec) {
+        detect();
+        Res r = new Res();
+        Process p = null;
+        try {
+            p = new ProcessBuilder(suCmd(cmd)).start();
+            final InputStream is = p.getInputStream();
+            final InputStream es = p.getErrorStream();
+            final ByteArrayOutputStream ob = new ByteArrayOutputStream();
+            final ByteArrayOutputStream eb = new ByteArrayOutputStream();
+            Thread t1 = new Thread(() -> pump(is, ob));
+            Thread t2 = new Thread(() -> pump(es, eb));
+            t1.start();
+            t2.start();
+            try {
+                OutputStream os = p.getOutputStream();
+                os.write(input == null ? new byte[0] : input.getBytes("UTF-8"));
+                os.flush();
+                os.close();
+            } catch (Exception ignored) {
+            }
+            boolean done = p.waitFor(timeoutSec, TimeUnit.SECONDS);
+            if (!done) {
+                r.timedOut = true;
+                p.destroyForcibly();
+            }
+            t1.join(3000);
+            t2.join(3000);
+            r.out = new String(ob.toByteArray(), "UTF-8").trim();
+            r.err = new String(eb.toByteArray(), "UTF-8").trim();
+            r.rc = done ? p.exitValue() : -9;
+        } catch (Exception e) {
+            r.err = String.valueOf(e);
+        } finally {
+            if (p != null) {
+                try {
+                    p.destroy();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return r;
     }
 
     private static Res execRaw(String[] argv, int timeoutSec) {

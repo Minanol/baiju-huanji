@@ -1,6 +1,8 @@
 package com.minanol.migrate;
 
 import android.graphics.drawable.Drawable;
+import java.util.ArrayList;
+import java.util.List;
 
 import org.json.JSONObject;
 
@@ -20,6 +22,16 @@ public class AppInfo {
     public boolean hasData = true;
     /** 预置应用：系统分区内，或厂商出厂预装在 data 分区的自家应用 */
     public boolean preset = false;
+
+    // ---- 应用「文件」：用户主动保存到公共目录的文件（如 Download/QQ、Download/WeiXin）
+    /** 相对 /data/media/0 的目录列表（仅非空的） */
+    public List<String> userDirs = new ArrayList<>();
+    /** 这些目录的总占用（KB），-1 统计中 */
+    public long filesKb = -1;
+    public int fileCount = 0;
+    public boolean hasFiles = false;
+    /** 勾选应用后是否同时传这些文件 */
+    public boolean withFiles = false;
 
     // ---- 文件传输：复用同一个引擎与进度展示（文件 / 文件夹都作为一个独立原子）
     public boolean isFile = false;

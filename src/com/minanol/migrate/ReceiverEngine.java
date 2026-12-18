@@ -1382,7 +1382,7 @@ public class ReceiverEngine {
                 return;
             }
             // 归属与上下文：和系统 /sdcard 里普通文件一致（media_rw:media_rw + media_rw_data_file）
-            Root.Res fr = Root.exec("chown -Rh 1023:1023 " + q + " && chcon -R u:object_r:media_rw_data_file:s0 " + q, 3600);
+            Root.Res fr = Root.exec("chown -Rh 1023:1023 " + q + " && chcon -Rh u:object_r:media_rw_data_file:s0 " + q, 3600);
             if (!fr.ok()) {
                 Proto.sendLine(out, errObj("属主/上下文修复失败：" + Proto.tail(fr.err.isEmpty() ? fr.out : fr.err, 160)));
                 msg = "属主/上下文修复失败";
@@ -1846,17 +1846,17 @@ public class ReceiverEngine {
     private String fixScript(String pkg, List<String> paths, String uid, String privCtx, String userdeCtx, String egid) {
         List<String> cmds = new ArrayList<>();
         cmds.add("chown -Rh " + uid + ":" + uid + " /data/data/" + pkg);
-        cmds.add("chcon -R " + privCtx + " /data/data/" + pkg);
+        cmds.add("chcon -Rh " + privCtx + " /data/data/" + pkg);
         cmds.add("chmod -R go-w /data/data/" + pkg);
         for (String p : paths) {
             if (p.startsWith("user_de/")) {
                 cmds.add("chown -Rh " + uid + ":" + uid + " /data/" + p);
-                cmds.add("chcon -R " + userdeCtx + " /data/" + p);
+                cmds.add("chcon -Rh " + userdeCtx + " /data/" + p);
                 cmds.add("chmod -R go-w /data/" + p);
             } else if (p.startsWith("media/")) {
                 cmds.add("chown -Rh " + uid + ":" + egid + " /data/" + p);
                 cmds.add("chmod 2770 /data/" + p);
-                cmds.add("chcon -R u:object_r:media_rw_data_file:s0 /data/" + p);
+                cmds.add("chcon -Rh u:object_r:media_rw_data_file:s0 /data/" + p);
                 cmds.add("find /data/" + p + " -type d -exec chmod o+x {} +");
             }
         }

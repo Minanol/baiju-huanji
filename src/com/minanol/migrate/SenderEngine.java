@@ -960,7 +960,7 @@ public class SenderEngine {
             line = Proto.readLine(in);
             if (line == null) return fail("接收端未返回结果");
             JSONObject res = new JSONObject(line);
-            if (!res.optBoolean("ok")) return fail("接收端：" + res.optString("msg", "失败"));
+            if (!res.optBoolean("ok")) return fail("接收端：" + errText(res));
             boolean md5ok = res.optBoolean("md5ok", false)
                     && dataMd5.equalsIgnoreCase(res.optString("md5", ""));
             if (!md5ok) return fail("MD5 校验不一致");
@@ -1105,7 +1105,7 @@ public class SenderEngine {
             if (line == null) return fail("接收端无响应");
             JSONObject rep = new JSONObject(line);
             if (rep.has("error")) return fail(rep.optString("error"));
-            if (!rep.optBoolean("ok")) return fail(rep.optString("msg", "接收端处理失败"));
+            if (!rep.optBoolean("ok")) return fail(errText(rep));
             if (!connected || ctrl == null) return fail("握手已断开");
             Result r = new Result();
             r.ok = true;
@@ -1221,7 +1221,7 @@ public class SenderEngine {
             line = Proto.readLine(in);
             if (line == null) return fail("接收端未返回结果");
             JSONObject res = new JSONObject(line);
-            if (!res.optBoolean("ok")) return fail("接收端：" + res.optString("msg", "失败"));
+            if (!res.optBoolean("ok")) return fail("接收端：" + errText(res));
             boolean md5ok = res.optBoolean("md5ok", false) && md5.equalsIgnoreCase(res.optString("md5", ""));
             if (!md5ok) return fail("MD5 校验不一致");
             if (!connected || ctrl == null) return fail("握手已断开");
@@ -1279,8 +1279,17 @@ public class SenderEngine {
         }
     }
 
+    private static String errText(JSONObject res) {
+        if (res.has("error") && !res.optString("error").isEmpty()) return res.optString("error");
+        return res.optString("msg", "失败");
+    }
+
     private String buildTar(String pkg, List<String> paths, boolean libExcl) {
-        StringBuilder sb = new StringBuilder("tar -cf - --exclude=cache --exclude=code_cache");
+        // 只排除各数据根目录下一层的 cache / code_cache，避免把 cso/.../cache 这类用户数据也排掉导致悬空符号链接
+        StringBuilder sb = new StringBuilder("tar -cf -");
+        for (String p : paths) {
+            sb.append(" --exclude=").append(p).append("/cache --exclude=").append(p).append("/code_cache");
+        }
         if (libExcl) sb.append(" --exclude=data/").append(pkg).append("/lib");
         sb.append(" -C /data");
         for (String p : paths) sb.append(" ").append(p);
